@@ -47,6 +47,9 @@ ALLOWED_ENV = (
     "PATH", "LANG", "LC_ALL", "TERM", "TZ", "HTTP_PROXY", "HTTPS_PROXY",
     "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
 )
+NPM_HOME_EXEC = re.compile(
+    rb'exec "\$(?:HOME|\{HOME\})/([A-Za-z0-9._/-]+)/bin/codex" "\$@"'
+)
 EVAL_VERSION = "0.162.1"
 EVAL_PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
 
@@ -128,6 +131,93 @@ def secret_paths(root):
                     yield path, False
 
 
+def npm_package_metadata(package, names):
+    metadata = package / "package.json"
+    try:
+        if not metadata.is_file() or metadata.resolve(strict=True) != metadata:
+            raise ValueError
+        with metadata.open("rb") as stream:
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            raise ValueError
+        data = json.loads(raw)
+        if not isinstance(data, dict) or data.get("name") not in names:
+            raise ValueError
+        return data
+    except (OSError, ValueError, UnicodeError, RuntimeError):
+        raise PreflightError("invalid Codex npm package metadata") from None
+
+
+def npm_wrapper_installation(codex, executable, home, protected):
+    """Recognize the literal npm shim wrapper without executing or sourcing it."""
+    try:
+        with executable.open("rb") as stream:
+            header = stream.read(4097)
+    except OSError:
+        return None
+    if len(header) > 4096 or b"\r" in header or b"\0" in header:
+        return None
+    lines = header.removesuffix(b"\n").split(b"\n")
+    if len(lines) < 2 or lines[0] != b"#!/bin/sh":
+        return None
+    if any(line and (not line.startswith(b"#") or line.rstrip(b" \t").endswith(b"\\"))
+           for line in lines[1:-1]):
+        return None
+    match = NPM_HOME_EXEC.fullmatch(lines[-1])
+    if match is None:
+        return None
+    parts = match[1].decode("ascii").split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    prefix = home.joinpath(*parts)
+    if not os.environ.get("HOME") or home == Path("/"):
+        raise PreflightError("Codex npm wrapper requires HOME")
+    for path in (codex, executable, prefix):
+        if any(other is not None and
+               (path.is_relative_to(other) or other.is_relative_to(path))
+               for other in protected):
+            raise PreflightError("Codex npm installation overlaps a sandbox workspace or state directory")
+
+    shim = prefix / "bin" / "codex"
+    package = prefix / "lib" / "node_modules" / "@openai" / "codex"
+    entrypoint = package / "bin" / "codex.js"
+    try:
+        valid = (prefix.resolve(strict=True) == prefix
+                 and shim.parent.resolve(strict=True) == shim.parent
+                 and entrypoint.is_file() and entrypoint.resolve(strict=True) == entrypoint
+                 and shim.is_symlink() and shim.resolve(strict=True) == entrypoint
+                 and os.access(entrypoint, os.X_OK))
+    except (OSError, RuntimeError):
+        valid = False
+    if not valid:
+        raise PreflightError("invalid or missing Codex npm shim or entrypoint")
+    metadata = npm_package_metadata(package, ("@openai/codex",))
+    node = shutil.which("node")
+    if node is None or not Path(node).resolve().is_relative_to(Path("/usr")):
+        raise PreflightError("Codex npm wrapper requires a system Node runtime")
+
+    arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(
+        platform.machine().lower())
+    native = None
+    if arch is not None:
+        name = "codex-linux-" + arch
+        full_name = "@openai/" + name
+        for parent in (package / "node_modules" / "@openai", package.parent):
+            candidate = parent / name
+            if candidate.exists() or candidate.is_symlink():
+                if not candidate.is_dir() or candidate.resolve(strict=True) != candidate:
+                    raise PreflightError("invalid Codex npm platform package path")
+                npm_package_metadata(candidate, ("@openai/codex", full_name))
+                native = candidate
+                break
+        optional = metadata.get("optionalDependencies", {})
+        if not isinstance(optional, dict):
+            raise PreflightError("invalid Codex npm platform dependency declaration")
+        if native is None and full_name in optional:
+            raise PreflightError("missing Codex npm platform package")
+    return shim, entrypoint, package, native
+
+
 def command(args, forwarded, empty_file):
     if sys.platform != "linux":
         raise PreflightError("Linux is required for bubblewrap")
@@ -184,27 +274,34 @@ def command(args, forwarded, empty_file):
             bind(path)
     cmd.extend(["--tmpfs", "/tmp", "--tmpfs", str(home), "--proc", "/proc", "--dev", "/dev"])
 
-    # npm entrypoints are symlinks into a package containing JS and native assets.
-    # Mount only that package, never the surrounding home or node_modules tree.
     executable = codex.resolve(strict=True)
-    package = next((p for p in executable.parents if (p / "package.json").is_file()), None)
-    if package is not None:
-        bind(package)
-        # Recent npm releases keep the native binary in an optional package.
-        for native in (package / "node_modules" / "@openai").glob("codex-linux-*"):
-            bind(native.resolve(), native)
-        for native in package.parent.glob("codex-linux-*"):
-            bind(native.resolve(), native)
-    else:
+    wrapper = npm_wrapper_installation(codex, executable, home, (root, codex_home, common))
+    if wrapper is not None:
+        shim, entrypoint, package, native = wrapper
         bind(executable)
-    if codex != executable:
-        if not str(codex).startswith("/usr/"):
-            cmd.extend(["--symlink", str(executable), str(codex)])
-    node = shutil.which("node")
-    if package is not None and node:
-        node_path = Path(os.path.abspath(node))
-        if not str(node_path).startswith("/usr/"):
-            bind(node_path.resolve(), node_path)
+        bind(package)
+        if native is not None and not native.is_relative_to(package):
+            bind(native)
+        cmd.extend(["--symlink", str(entrypoint), str(shim)])
+    else:
+        # Keep the existing direct-entrypoint path and its runtime mounts.
+        package = next((p for p in executable.parents if (p / "package.json").is_file()), None)
+        if package is None:
+            bind(executable)
+        else:
+            bind(package)
+            for native in (package / "node_modules" / "@openai").glob("codex-linux-*"):
+                bind(native.resolve(), native)
+            for native in package.parent.glob("codex-linux-*"):
+                bind(native.resolve(), native)
+    if codex != executable and not str(codex).startswith("/usr/"):
+        cmd.extend(["--symlink", str(executable), str(codex)])
+    if wrapper is None and package is not None:
+        node = shutil.which("node")
+        if node:
+            node_path = Path(os.path.abspath(node))
+            if not str(node_path).startswith("/usr/"):
+                bind(node_path.resolve(), node_path)
 
     bind(root, writable=args.mode == "implement")
     if common is not None:
