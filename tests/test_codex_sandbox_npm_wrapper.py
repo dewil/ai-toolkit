@@ -139,12 +139,14 @@ class NpmWrapperTests(SandboxFixture):
     # ---- tests ----
     def test_exact_forms_mount_only_the_codex_package(self):
         wt, _ = self.worktree()
-        forms = ((".npm-global", "$HOME", True, False),
-                 (".npm-braced", "${HOME}", False, False),
-                 (".local/share/npm-global", "$HOME", True, False),
-                 (".npm-nested", "$HOME", True, True))
-        for prefix, home, lf, nested in forms:
-            text = wrapper_text(prefix, home, lf)
+        forms = ((".npm-global", "$HOME", True, False, "# trusted launcher\n"),
+                 (".npm-braced", "${HOME}", False, False, "\n"),
+                 (".local/share/npm-global", "$HOME", True, False,
+                  "# a\n\n# b # not continued\n"),
+                 (".npm-nested", "$HOME", True, True, ""))
+        for prefix, home, lf, nested, pre in forms:
+            text = wrapper_text(prefix, home, lf).replace(
+                "\nexec ", "\n" + pre + "exec ", 1)
             lay = self.layout(prefix, nested=nested)
             wrapper = self.install(text)
             for mode, target in (("audit", None), ("implement", wt)):
@@ -162,7 +164,13 @@ class NpmWrapperTests(SandboxFixture):
         variants = {
             "bom": "\ufeff" + base,
             "crlf": base.replace("\n", "\r\n"),
-            "comment": base.replace("\nexec", "\n# note\nexec"),
+            "comment-continued": base.replace("\nexec", "\n# note \\\nexec"),
+            "comment-continued-spaces": base.replace("\nexec", "\n# note \\  \nexec"),
+            "comment-indented": base.replace("\nexec", "\n # note\nexec"),
+            "comment-nul": base.replace("\nexec", "\n# note\0\nexec"),
+            "comment-cr": base.replace("\nexec", "\n# note\r\nexec"),
+            "operator-between-comments": base.replace(
+                "\nexec", "\n# a\ntrue\n# b\nexec"),
             "extra-command": base + "true\n",
             "trailing-words": base.replace('"$@"', '"$@" extra'),
             "unquoted": base.replace('"$HOME/.npm-global/bin/codex"',
