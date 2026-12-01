@@ -15,6 +15,7 @@ import io
 import logging
 from pathlib import Path
 import time
+import mimetypes
 import uuid
 
 from telegram_session_owner import Disconnected, FloodWait, HistoryPage, SendUncertain
@@ -302,10 +303,11 @@ class Telegram:
                     result.append({"kind": "overflow"})
         return result
 
-    async def upload(self, path):
-        handle = await self._call(self.client.upload_file(str(path)))
+    async def upload(self, path, name=None):
+        name = name or Path(path).name
+        handle = await self._call(self.client.upload_file(str(path), file_name=name))
         token = str(uuid.uuid4())
-        self._uploads[token] = (handle, Path(path))
+        self._uploads[token] = (handle, Path(path), name)
         return token
 
     async def send(self, request, peer, uploads):
@@ -323,8 +325,16 @@ class Telegram:
                                                 caption=[request["text"]] + [""] * (len(handles) - 1),
                                                 force_document=True, **kwargs)
                 else:
-                    attrs, mime = self.utils.get_attributes(str(self._uploads[uploads[0]][1]),
+                    entry = self._uploads[uploads[0]]
+                    path = entry[1]
+                    name = entry[2] if len(entry) > 2 else path.name
+                    attrs, mime = self.utils.get_attributes(str(path),
                                                            force_document=not opts["voice"], voice_note=opts["voice"])
+                    # The copy is files/<index>; name and type come from the original file name.
+                    if not opts["voice"]:
+                        fn = self.types.DocumentAttributeFilename
+                        attrs = [a for a in attrs if not isinstance(a, fn)] + [fn(name)]
+                        mime = mimetypes.guess_type(name)[0] or mime
                     rpc = self.client.send_file(self._entity(peer), handles[0], caption=request["text"],
                                                 attributes=attrs, mime_type=mime,
                                                 force_document=not opts["voice"], voice_note=opts["voice"], **kwargs)
