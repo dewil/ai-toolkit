@@ -1173,7 +1173,10 @@ class Owner:
                 if wait > 0:
                     self._write_status(request, st, "rejected", "PACE_TOO_EARLY", 3, retry_after=wait)
                     return True
-            uploads = [await self._rpc("upload", path) for path in copies]
+            # Copies are stored as files/<index>: pass the original name so the
+            # recipient sees it instead of "(no name)" (01.12.2026).
+            uploads = [await self._rpc("upload", path, spec["name"])
+                       for path, spec in zip(copies, request["files"])]
             if self.clock.utc() >= request["expires_at"]:
                 raise client._Error("REQUEST_EXPIRED")
             if at is not None and not 120 <= at - self.clock.utc() <= 366 * 86400:

@@ -159,8 +159,8 @@ class FakeTelegram:
         self._log("events")
         return self.event_batches.pop(0) if self.event_batches else []
 
-    async def upload(self, path):
-        self._log("upload", Path(path))
+    async def upload(self, path, name=None):
+        self._log("upload", Path(path), name)
         return f"upload:{Path(path).name}"
 
     async def send(self, request, peer, uploads):

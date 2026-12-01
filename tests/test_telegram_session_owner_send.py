@@ -160,6 +160,16 @@ class Basics(OwnerCase):
         self.assertNotEqual(path, f)
         self.assertTrue(str(path).startswith(str(self.env.root("a"))))
 
+    def test_upload_passes_original_file_name(self):  # 01.12: вложение приходило "(no name)"
+        o = self.make()
+        f = self.base / "wave-pack.md"
+        write_file(f, b"payload")
+        st = self.deliver(o, send_request("a", files=[fspec(f)]))
+        self.assertEqual(st["code"], "SENT")
+        call = o.fake.tg.uploads()[0]
+        self.assertEqual(call[1].name, "0")  # копия в пакете по-прежнему files/<index>
+        self.assertEqual(call[2], "wave-pack.md")
+
     def test_internal_copy_denied_as_source(self):  # F22
         o = self.make()
         inner = self.env.root("a") / "spool.txt"
