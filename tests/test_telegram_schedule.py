@@ -992,6 +992,12 @@ class PreloadFileAttributesBeforeUpload(unittest.TestCase):
         get_attrs.assert_called_once()
 
 
+# Keep planned delivery ahead of the live clock used by pace_record.
+_PACED_TEST_0900 = (datetime.now(timezone.utc) + timedelta(days=1)).replace(
+    hour=9, minute=0, second=0, microsecond=0,
+)
+
+
 class PaceByDeliveryTime(unittest.TestCase):
     """Пункт 3 задачи: для отложенной отправки в реестр темпа пишется
     НАЗНАЧЕННОЕ время доставки (а не момент постановки в очередь), и проверка
@@ -1007,14 +1013,14 @@ class PaceByDeliveryTime(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def test_two_scheduled_far_apart_both_allowed(self):
-        dt1 = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
-        dt2 = datetime(2026, 12, 2, 9, 0, tzinfo=timezone.utc)
+        dt1 = _PACED_TEST_0900
+        dt2 = dt1 + timedelta(days=1)
         self.assertEqual(tgs.pace_guard("acc", 42, skip=False, at=dt1), 0)
         tgs.pace_record("acc", 42, 300, at=dt1, scheduled=True)
         self.assertEqual(tgs.pace_guard("acc", 42, skip=False, at=dt2), 0)
 
     def test_two_scheduled_close_together_second_refused(self):
-        dt1 = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+        dt1 = _PACED_TEST_0900
         dt2 = dt1 + timedelta(seconds=5)
         self.assertEqual(tgs.pace_guard("acc", 42, skip=False, at=dt1), 0)
         tgs.pace_record("acc", 42, 300, at=dt1, scheduled=True)
@@ -1038,7 +1044,7 @@ class PaceByDeliveryTime(unittest.TestCase):
         # pace_scheduled_key), а не переписывают верхнеуровневые ts/chars/
         # required (те - только для последней ОБЫЧНОЙ отправки, которой тут
         # не было вовсе - поэтому ключа "acc:42" в реестре нет совсем).
-        dt = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+        dt = _PACED_TEST_0900
         tgs.pace_record("acc", 42, 100, at=dt, scheduled=True)
         state = json.loads(tgs.PACE_STATE_PATH.read_text(encoding="utf-8"))
         self.assertNotIn("acc:42", state)
@@ -1088,8 +1094,8 @@ class MultipleScheduledEntries(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def test_0900_1200_0900_third_refused(self):
-        dt_0900 = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
-        dt_1200 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+        dt_0900 = _PACED_TEST_0900
+        dt_1200 = dt_0900 + timedelta(hours=3)
         self.assertEqual(tgs.pace_guard("acc", 42, skip=False, at=dt_0900), 0)
         tgs.pace_record("acc", 42, 300, at=dt_0900, scheduled=True)
         # Второе, далекое от первого, проходит - и не должно вытеснить первое.
@@ -1142,8 +1148,8 @@ class MultipleScheduledEntries(unittest.TestCase):
             }
             tgs.PACE_STATE_PATH.write_text(json.dumps(state), encoding="utf-8")
 
-        dt_0900 = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
-        dt_1200 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+        dt_0900 = _PACED_TEST_0900
+        dt_1200 = dt_0900 + timedelta(hours=3)
 
         self.assertEqual(tgs.pace_guard("acc", 42, skip=False, at=dt_0900), 0)
         tgs.pace_record("acc", 42, 300, at=dt_0900, scheduled=True)
