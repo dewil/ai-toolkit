@@ -10,6 +10,7 @@ from pathlib import Path
 import threading
 import time
 import unittest
+from unittest import mock
 
 from test_telegram_session_owner_fakes import (
     Base, FakeClock, FakeStore, NOW, import_client, import_owner, refresh_request,
@@ -274,6 +275,82 @@ class ClientLocal(Base):
         self.store.list = listing
         result = self.client.submit(self.root, send_request(), clock=self.clock, timeout=0, store=self.store)
         self.assertEqual(result["code"], "WAIT_TIMEOUT")
+
+    def test_submit_list_control_keeps_old_package_and_publishes_new(self):
+        store = import_owner().Store()
+        old = write_package(self.root, send_request(), where='outbox')
+
+        request = send_request()
+        result = self.client.submit(
+            self.root, request, clock=self.clock, timeout=0, store=store)
+
+        self.assertEqual((result["code"], result["state"]), ("WAIT_TIMEOUT", "queued"))
+        found = [p for p in store.list(self.root / 'outbox')
+                 if p.name == 'request.json']
+        self.assertEqual(len(found), 2)
+        self.assertIn(old / 'request.json', found)
+        self.assertIn(self.root / "outbox" / request["request_id"] / "request.json", found)
+
+    def test_submit_survives_old_package_vanishing_between_scan_and_open(self):
+        store = import_owner().Store()
+        old = write_package(self.root, send_request(), where='outbox')
+        lock_path = self.root / 'quota.lock'
+        real_scandir = os.scandir
+        removed = []
+
+        def racing_scandir(path="."):
+            if not removed and os.fspath(path) == str(old):
+                with store.lock(lock_path):
+                    (old / "request.json").unlink()
+                    old.rmdir()
+                    removed.append(old)
+            return real_scandir(path)
+
+        request = send_request()
+        with mock.patch("os.scandir", side_effect=racing_scandir):
+            result = self.client.submit(
+                self.root, request, clock=self.clock, timeout=0, store=store)
+
+        self.assertEqual(removed, [old], "инъекция не сработала под quota.lock")
+        self.assertFalse(old.exists())
+        self.assertEqual((result["code"], result["state"]), ("WAIT_TIMEOUT", "queued"))
+        found = [p for p in store.list(self.root / 'outbox')
+                 if p.name == 'request.json']
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].parent, self.root / 'outbox' / request['request_id'])
+
+    def test_store_list_keeps_top_missing_access_errors_and_symlink_contract(self):
+        store = import_owner().Store()
+
+        with self.assertRaises(FileNotFoundError):
+            store.list(self.root / 'absent')
+
+        tree = self.root / 'tree'
+        sub = tree / 'sub'
+        sub.mkdir(parents=True)
+        (tree / 'real.txt').write_text('x')
+        real_scandir = os.scandir
+        for code, exc_type in ((errno.EACCES, PermissionError), (errno.EIO, OSError)):
+            with self.subTest(errno=code):
+                def failing(path='.', _code=code):
+                    if os.fspath(path) == str(sub):
+                        raise OSError(_code, 'injected')
+                    return real_scandir(path)
+
+                with mock.patch('os.scandir', side_effect=failing):
+                    with self.assertRaises(exc_type) as cm:
+                        store.list(tree)
+                self.assertEqual(cm.exception.errno, code)
+
+        outside = self.root / 'outside'
+        outside.mkdir()
+        (outside / 'secret.txt').write_text('s')
+        link = tree / 'link'
+        os.symlink(str(outside), str(link))
+        listed = store.list(tree)
+        self.assertIn(tree / 'real.txt', listed)
+        self.assertEqual([p for p in listed if p.name == 'secret.txt'], [])
+        self.assertFalse([p for p in listed if link in p.parents])
 
     def test_refresh_uses_same_spool(self):
         request = refresh_request()

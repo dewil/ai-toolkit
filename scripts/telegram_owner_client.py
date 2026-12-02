@@ -109,7 +109,14 @@ def _infrastructure(store, root):
         if _inspect(store, p) is not None:
             _private(store, p, "dir" if name in ("tmp", "outbox", "status") else "file")
             if name in ("tmp", "outbox", "status"):
-                for child in store.list(p):
+                try:
+                    children = store.list(p)
+                except FileNotFoundError:
+                    # A quota sweep can remove a nested package before scandir.
+                    # Retry only this preflight walk after rechecking the root.
+                    _private(store, p, "dir")
+                    children = store.list(p)
+                for child in children:
                     try:
                         info = store.inspect(child)
                         _private(store, child, "dir" if info["kind"] == "dir" else "file")
