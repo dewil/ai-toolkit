@@ -234,13 +234,36 @@ class Telegram:
         except Exception:
             raise Disconnected() from None
 
-    async def history(self, peer, *, after_id, limit):
-        # Export filtering and topic-root ids cannot determine raw page progress.
-        return await self._read(peer, min_id=after_id, reverse=True, limit=limit,
-                                history_page=limit is not None, wait_time=0)
+    async def resolve_topic(self, peer, *, topic_id):
+        if peer["kind"] != "Channel":
+            return False
 
-    async def recent(self, peer, *, limit):
-        return await self._read(peer, limit=limit, wait_time=0, download_media=False)
+        async def lookup():
+            try:
+                request = self.functions.messages.GetForumTopicsByIDRequest(
+                    peer=self._entity(peer), topics=[topic_id])
+                return await self.client(request)
+            except (self.errors.ChannelForumMissingError, self.errors.ChannelInvalidError,
+                    self.errors.ChannelPrivateError, self.errors.PeerIdInvalidError,
+                    self.errors.TopicDeletedError):
+                return None
+
+        result = await self._call(lookup())
+        return result is not None and any(
+            isinstance(topic, self.types.ForumTopic) and topic.id == topic_id
+            for topic in result.topics
+        )
+
+    async def history(self, peer, *, after_id, limit, topic_id=None):
+        # Export filtering and topic-root ids cannot determine raw page progress.
+        topic_args = {"reply_to": topic_id} if topic_id is not None else {}
+        return await self._read(peer, min_id=after_id, reverse=True, limit=limit,
+                                history_page=limit is not None, wait_time=0,
+                                download_media=topic_id is None, **topic_args)
+
+    async def recent(self, peer, *, limit, topic_id=None):
+        topic_args = {"reply_to": topic_id} if topic_id is not None else {}
+        return await self._read(peer, limit=limit, wait_time=0, download_media=False, **topic_args)
 
     def _update_peer(self, value):
         if value is None:
@@ -277,6 +300,9 @@ class Telegram:
                     msg._finish_init(self.client, {}, None)
                 peer = self._update_peer(msg.peer_id)
                 if peer is None or (peer["kind"], peer["id"]) not in self._entities:
+                    continue
+                destinations = tuple(self._media_configs(peer))
+                if destinations and all(d["project_config"].get("topic_only") for d in destinations):
                     continue
                 try:
                     record = await self._record(msg, sequence)
