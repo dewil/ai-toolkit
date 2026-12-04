@@ -15,15 +15,21 @@ class Interrupted(BaseException):
     pass
 
 
+class CorruptPublication(FakeStore):
+    def publish(self, source, dest):
+        super().publish(source, dest)
+        if dest.name == "attachment":
+            (dest / "body").write_bytes(b"corrupt")
+
+
 class Recovery(Base):
-    def test_result_published_before_receipt_survives_restart(self):
+    def prepare(self, store=None, **record):
         tg = DLTelegram("a")
         tg.dl_calls = []
         tg.history_data = [{"id": 101, "type": "message", "text": "synthetic",
-                            "date_unixtime": 1700000000, "file_name": "report.pdf"}]
+                            "date_unixtime": 1700000000, "file_name": "report.pdf", **record}]
         dest = self.env.destination()
         dest["project_config"] = {"media": False}
-        store = FakeStore()
         owner = self.env.make_owner(tg=tg, destinations=[dest], store=store)
         self.assertEqual(run(owner.start())["code"], "READY")
         self.addCleanup(lambda: run(owner.close()))
@@ -33,6 +39,11 @@ class Recovery(Base):
                    "destination_id": "d1", "message_id": 101}
         root = self.env.root("a")
         package = write_package(root, request)
+        return tg, dest, owner, root, rid, package
+
+    def test_result_published_before_receipt_survives_restart(self):
+        store = FakeStore()
+        tg, dest, owner, root, rid, package = self.prepare(store)
         store.fail_on[("atomic_write", f"status/{rid}.json")] = ("before", Interrupted())
         with self.assertRaises(Interrupted):
             run(owner.step())
@@ -46,6 +57,32 @@ class Recovery(Base):
         status = read_status(root, rid)
         self.assertEqual(status["code"], "DOWNLOADED")
         self.assertEqual(len(tg.dl_calls), 1)
+
+    def test_corrupted_publication_cannot_be_reported_as_downloaded(self):
+        _, _, owner, root, rid, _ = self.prepare(CorruptPublication())
+        run(owner.step())
+        status = read_status(root, rid)
+        self.assertEqual(status["code"], "ATTACHMENT_DOWNLOAD_FAILED")
+        self.assertEqual(status["result"], {})
+
+    def test_deleted_record_cannot_fetch_attachment(self):
+        tg, _, owner, root, rid, _ = self.prepare(deleted=True)
+        run(owner.step())
+        self.assertEqual(read_status(root, rid)["code"], "ATTACHMENT_NOT_FOUND")
+        self.assertEqual(tg.dl_calls, [])
+
+    def test_corrupt_mirror_or_pending_journal_denies_attachment(self):
+        for name in ("result.json", ".telegram-owner-journal.json"):
+            with self.subTest(name=name):
+                tg, _, owner, root, rid, _ = self.prepare()
+                path = self.env.projects / "chat1" / name
+                path.write_bytes(b"synthetic malformed json")
+                run(owner.step())
+                self.assertEqual(read_status(root, rid)["code"], "MIRROR_UNAVAILABLE")
+                self.assertEqual(tg.dl_calls, [])
+                self.assertEqual(path.read_bytes(), b"synthetic malformed json")
+                path.unlink()
+                run(owner.close())
 
 
 class PeerChannel:

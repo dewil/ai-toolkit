@@ -713,19 +713,7 @@ class Owner:
         body = ready / "body"
         destination_id = mirror.destination["destination_id"]
         try:
-            if self._optional_inspect(ready) is not None:
-                client._private(self.store, ready, "dir")
-                client._private(self.store, ready / "receipt.json", "file")
-                saved = client._read_json(self.store, ready / "receipt.json")
-                result = saved["result"]
-                info = client._private(self.store, body, "file")
-                if (saved["request_hash"] != st["request_hash"] or saved["peer"] != mirror.identity
-                        or result["path"] != str(body) or result["destination_id"] != destination_id
-                        or result["message_id"] != message_id or result["size"] != info["size"]
-                        or info["size"] > client.FILE_LIMIT
-                        or hashlib.sha256(self.store.read(body)).hexdigest() != result["sha256"]):
-                    raise client._Error("ATTACHMENT_DOWNLOAD_FAILED")
-            else:
+            if self._optional_inspect(ready) is None:
                 stage = package / ".attachment-stage"
                 with self.store.lock(self.root / "quota.lock"):
                     if self._optional_inspect(stage) is not None:
@@ -752,6 +740,17 @@ class Owner:
                 self.store.atomic_write(stage / "receipt.json", client._json(
                     {"request_hash": st["request_hash"], "peer": mirror.identity, "result": result}))
                 self.store.publish(stage, ready)
+            client._private(self.store, ready, "dir")
+            client._private(self.store, ready / "receipt.json", "file")
+            saved = client._read_json(self.store, ready / "receipt.json")
+            result = saved["result"]
+            info = client._private(self.store, body, "file")
+            if (saved["request_hash"] != st["request_hash"] or saved["peer"] != mirror.identity
+                    or result["path"] != str(body) or result["destination_id"] != destination_id
+                    or result["message_id"] != message_id or result["size"] != info["size"]
+                    or info["size"] > client.FILE_LIMIT
+                    or hashlib.sha256(client._read_bytes(self.store, body, client.FILE_LIMIT)).hexdigest() != result["sha256"]):
+                raise client._Error("ATTACHMENT_DOWNLOAD_FAILED")
         except OSError as error:
             code = "LIMIT_EXCEEDED" if error.errno == errno.EFBIG else "ATTACHMENT_DOWNLOAD_FAILED"
             raise client._Error(code) from None
