@@ -303,6 +303,10 @@ class Mirror:
         self.state_path = self.directory / ".telegram-owner-state.json"
         self.journal = self.directory / ".telegram-owner-journal.json"
         self.identity = {k: peer[k] for k in ("account", "kind", "id")}
+        options = destination.get("project_config", {})
+        self.topic_id = options["topic_id"] if options.get("topic_only") else None
+        if self.topic_id is not None:
+            self.identity["topic_id"] = self.topic_id
 
     def _read(self, path):
         try:
@@ -323,6 +327,13 @@ class Mirror:
         with self.store.lock(self.directory / ".telegram-owner.lock"):
             yield
 
+    def topic_records_match(self, rows):
+        return all(
+            row["record"]["id"] == self.topic_id if row.get("kind") == "topic"
+            else row.get("topic_id") == self.topic_id
+            for row in rows
+        )
+
     def _validate(self, data):
         if (not isinstance(data, dict)
                 or data.get("id") is not None and (not _id(data["id"]) or data["id"] != self.peer["id"])
@@ -336,6 +347,11 @@ class Mirror:
                 raise ValueError("MIRROR_INVALID")
             if len({r["id"] for r in records}) != len(records):
                 raise ValueError("MIRROR_INVALID")
+        if self.topic_id is not None and (
+            data.get("topic_id") != self.topic_id or not self.topic_records_match(data["messages"])
+            or any(t["id"] != self.topic_id for t in data.get("topics", []))
+        ):
+            raise ValueError("MIRROR_INVALID")
 
     def load(self):
         data = self._read(self.result)
@@ -346,6 +362,10 @@ class Mirror:
             self._validate(pending["result"])
             if pending["state"]["peer"] != self.identity:
                 raise ValueError("MIRROR_INVALID")
+            if self.topic_id is not None:
+                self._validate(pending["state"]["boundary"])
+                if pending["prev"] is not None:
+                    self._validate(pending["prev"])
             self._finish(pending)
             data = pending["result"]
         if data is None:
@@ -357,6 +377,8 @@ class Mirror:
                     "type": chat_type, "id": self.peer["id"], "topics": [], "messages": []}
             if self.peer.get("username"):
                 data["username"] = self.peer["username"]
+            if self.topic_id is not None:
+                data["topic_id"] = self.topic_id
         elif "topics" not in data or data.get("id") is None:
             backup = self.directory / "result.pre-migration.json"
             if self._read(backup) is None:
@@ -376,6 +398,8 @@ class Mirror:
                      "boundary": deepcopy(data), "checkpoint_id": None}
         elif state["peer"] != self.identity:
             raise ValueError("MIRROR_INVALID")
+        if self.topic_id is not None:
+            self._validate(state["boundary"])
         return data, state
 
     def _finish(self, pending):

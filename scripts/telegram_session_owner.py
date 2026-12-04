@@ -31,7 +31,7 @@ from telegram_mirror import Mirror
 # Public adapter budgets include conversion/media work. Connect includes dialog
 # pagination and its bounded FloodWait sleeps; transport/auth have a shorter
 # deadline inside Telethon. RPC completions also reset the progress watchdog.
-RPC_TIMEOUTS = {"connect": 240, "disconnect": 15, "resolve": 30,
+RPC_TIMEOUTS = {"connect": 240, "disconnect": 15, "resolve": 30, "resolve_topic": 30,
                 "history": 240, "recent": 60, "events": 60,
                 "upload": 120, "send": 60, "scheduled": 30}
 WATCHDOG_TIMEOUT = 300
@@ -455,6 +455,14 @@ class Owner:
                     or not (type(peer) is int and peer > 0 or isinstance(peer, str) and peer)
                     or not isinstance(entry.get("project_config"), dict)):
                 raise _StartError("INVALID_CONFIG")
+            options = entry["project_config"]
+            topic_only = options.get("topic_only", False)
+            if type(topic_only) is not bool:
+                raise _StartError("INVALID_CONFIG")
+            if topic_only:
+                topic_id = options.get("topic_id")
+                if type(topic_id) is not int or topic_id <= 1 or options.get("media") is not False:
+                    raise _StartError("INVALID_CONFIG")
             project = _absolute(entry.get("project_root"))
             dest = entry.get("dest")
             if not isinstance(dest, str) or not dest:
@@ -530,7 +538,7 @@ class Owner:
                         raise _StartError("INVALID_CONFIG")
                     resolved[target] = peer
                 self._mirrors.append(Mirror(destination, resolved[target], self.store))
-        await self._sync_mirrors(self._mirrors)
+        await self._sync_mirrors([m for m in self._mirrors if m.topic_id is None])
         if self._pending_events:
             self._apply_events()
             # An orphan still absent from a completed history/recent check
@@ -538,9 +546,11 @@ class Owner:
             self._pending_events.clear()
 
     async def _sync_mirrors(self, mirrors):
+        import telegram_owner_client as client
+
         groups = {}
         for mirror in mirrors:
-            key = (mirror.peer["kind"], mirror.peer["id"])
+            key = (mirror.peer["kind"], mirror.peer["id"], mirror.topic_id)
             groups.setdefault(key, []).append(mirror)
         for group in groups.values():
             cursors = []
@@ -553,10 +563,20 @@ class Owner:
                     cursors.append(catchup.get("after_id", cursor))
                     boundaries.append(catchup.get("from_id", cursor))
             after_id = min(cursors)
+            lead = group[0]
+            topic_args = {}
+            if lead.topic_id is not None:
+                topic_args["topic_id"] = lead.topic_id
+                if not await self._rpc("resolve_topic", lead.peer, **topic_args):
+                    raise client._Error("TOPIC_NOT_AVAILABLE")
             while True:
-                history = await self._rpc("history", group[0].peer,
-                                          after_id=after_id, limit=HISTORY_PAGE_SIZE)
+                history = await self._rpc("history", lead.peer, after_id=after_id,
+                                          limit=HISTORY_PAGE_SIZE, **topic_args)
+                if topic_args and not lead.topic_records_match(history):
+                    raise client._Error("TOPIC_SCOPE_MISMATCH")
                 complete = getattr(history, "complete", len(history) < HISTORY_PAGE_SIZE)
+                if topic_args and complete and not history:
+                    break
                 next_id = getattr(history, "next_id", None)
                 cursors = []
                 for mirror, boundary in zip(group, boundaries):
@@ -581,7 +601,9 @@ class Owner:
                 if cursor <= after_id:
                     raise ValueError("MIRROR_HISTORY_NO_PROGRESS")
                 after_id = cursor
-            recent = await self._rpc("recent", group[0].peer, limit=50)
+            recent = await self._rpc("recent", lead.peer, limit=50, **topic_args)
+            if topic_args and not lead.topic_records_match(recent):
+                raise client._Error("TOPIC_SCOPE_MISMATCH")
             for mirror in group:
                 with mirror.locked():
                     data, state = mirror.load()
@@ -600,6 +622,8 @@ class Owner:
         needs_catchup = False
         orphans = []
         for mirror in self._mirrors:
+            if mirror.topic_id is not None:
+                continue
             batch = [e for e in self._pending_events if e.get("peer") is not None
                      and all(e["peer"].get(k) == mirror.peer[k] for k in ("account", "kind", "id"))
                      and e["kind"] in ("new", "edit", "delete", "topic")]
@@ -633,9 +657,14 @@ class Owner:
         if not matches:
             raise client._Error("DESTINATION_NOT_REGISTERED")
         mirror = matches[0]
-        with mirror.locked():
-            _, state = mirror.load()
-            saved = state.get("refreshes", {}).get(request["request_id"])
+        try:
+            with mirror.locked():
+                _, state = mirror.load()
+                saved = state.get("refreshes", {}).get(request["request_id"])
+        except ValueError as error:
+            if mirror.topic_id is not None and str(error) == "MIRROR_INVALID":
+                raise client._Error("TOPIC_SCOPE_MISMATCH") from None
+            raise
         if saved is not None:
             self._write_status(request, st, "refreshed", "REFRESHED", result=saved)
             return
