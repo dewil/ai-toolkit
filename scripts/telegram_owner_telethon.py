@@ -234,6 +234,47 @@ class Telegram:
         except Exception:
             raise Disconnected() from None
 
+    async def download_attachment(self, peer, *, message_id, topic_id, file, max_bytes):
+        import telegram_owner_client as client
+
+        try:
+            msg = await self.client.get_messages(self._entity(peer), ids=message_id)
+        except self.errors.FloodWaitError as error:
+            raise FloodWait(error.seconds) from None
+        except (ConnectionError, TimeoutError):
+            raise Disconnected() from None
+        except self.errors.RPCError:
+            raise client._Error("ATTACHMENT_DOWNLOAD_FAILED") from None
+        if msg is None or msg.id != message_id:
+            raise client._Error("ATTACHMENT_NOT_FOUND")
+        identity = self._update_peer(getattr(msg, "peer_id", None))
+        if (identity is None or any(identity[k] != peer[k] for k in ("account", "kind", "id"))
+                or (topic_id is not None
+                    and self.snapshot.topic_id_from_reply(getattr(msg, "reply_to", None)) != topic_id)
+                or not isinstance(getattr(msg, "media", None),
+                                  (self.types.MessageMediaDocument, self.types.MessageMediaPhoto))
+                or msg.file is None):
+            raise client._Error("ATTACHMENT_NOT_FOUND")
+        size = msg.file.size
+        if type(size) is not int or size < 0:
+            raise client._Error("ATTACHMENT_DOWNLOAD_FAILED")
+        if size > max_bytes:
+            raise client._Error("LIMIT_EXCEEDED")
+        name = Path(msg.file.name or f"{message_id}{msg.file.ext or '.bin'}").name
+        if not name or not name.isprintable() or name in (".", ".."):
+            name = f"{message_id}.bin"
+        try:
+            result = await self.client.download_media(msg, file=file)
+        except self.errors.FloodWaitError as error:
+            raise FloodWait(error.seconds) from None
+        except (ConnectionError, TimeoutError):
+            raise Disconnected() from None
+        except self.errors.RPCError:
+            raise client._Error("ATTACHMENT_DOWNLOAD_FAILED") from None
+        if result is None:
+            raise client._Error("ATTACHMENT_DOWNLOAD_FAILED")
+        return {"name": name, "size": size}
+
     async def resolve_topic(self, peer, *, topic_id):
         if peer["kind"] != "Channel":
             return False

@@ -149,18 +149,26 @@ def main() -> int:
         "--no-media", action="store_true",
         help="не скачивать вложения (только текст и метаданные)",
     )
+    parser.add_argument("--download-message", type=int, metavar="MESSAGE_ID",
+                        help="скачать вложение из указанного сообщения через шлюз")
     tgs.owner_cli.arguments(parser)
     args = parser.parse_args()
     try:
         cfg = tgs.owner_cli.project(tgs.PROJECT_CONFIG_PATH)
         route = tgs.owner_cli.Route(args, cfg, tgs.PROJECT_ROOT)
+        if args.download_message is not None and not route.enabled:
+            return tgs.owner_cli.error(args, "OWNER_REQUIRED")
         if route.enabled:
             try:
                 dest = tgs.resolve_dest(args.out_path)
             except SystemExit:
                 raise tgs.owner_cli.client._Error("UNSAFE_PATH") from None
-            request = tgs.owner_cli.refresh_request(args, args.account, args.chat_id,
-                                                   dest)
+            if args.download_message is None:
+                request = tgs.owner_cli.refresh_request(args, args.account, args.chat_id, dest)
+            else:
+                request = tgs.owner_cli.envelope(args, "download", args.account)
+                request.update(selector={"peer": args.chat_id, "dest": str(dest)},
+                               message_id=args.download_message)
             reply = tgs.owner_cli.execute(route, request, args)
             return tgs.owner_cli.emit(reply, args)
     except tgs.owner_cli.client._Error as exc:
