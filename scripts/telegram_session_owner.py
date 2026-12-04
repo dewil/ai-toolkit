@@ -13,6 +13,7 @@ import ctypes
 import errno
 import fcntl
 import hashlib
+import io
 import json
 import logging
 import math
@@ -33,13 +34,24 @@ from telegram_mirror import Mirror
 # deadline inside Telethon. RPC completions also reset the progress watchdog.
 RPC_TIMEOUTS = {"connect": 240, "disconnect": 15, "resolve": 30, "resolve_topic": 30,
                 "history": 240, "recent": 60, "events": 60,
-                "upload": 120, "send": 60, "scheduled": 30}
+                "upload": 120, "send": 60, "scheduled": 30, "download_attachment": 120}
 WATCHDOG_TIMEOUT = 300
 HISTORY_PAGE_SIZE = 100
 MIN_FAILURE_UPTIME = 60  # With RestartSec=15: at most 4 starts per 300s.
 SWEEP_INTERVAL = 30
 OUTBOX_SETTLE_SECONDS = 2
-TERMINAL_STATES = frozenset(("sent", "scheduled", "refreshed", "rejected", "unknown"))
+TERMINAL_STATES = frozenset(("sent", "scheduled", "refreshed", "downloaded", "rejected", "unknown"))
+
+
+class _AttachmentBuffer(io.BytesIO):
+    def __init__(self, limit):
+        super().__init__()
+        self.limit = limit
+
+    def write(self, data):
+        if self.tell() + len(data) > self.limit:
+            raise OSError(errno.EFBIG, "Attachment limit exceeded")
+        return super().write(data)
 
 
 class HeartbeatWatchdog:
@@ -642,7 +654,7 @@ class Owner:
         self._pending_events = orphans
         return needs_catchup
 
-    async def _refresh(self, request, st):
+    def _select_mirror(self, request):
         import telegram_owner_client as client
 
         if "destination_id" in request:
@@ -656,7 +668,12 @@ class Owner:
             raise client._Error("INVALID_CONFIG")
         if not matches:
             raise client._Error("DESTINATION_NOT_REGISTERED")
-        mirror = matches[0]
+        return matches[0]
+
+    async def _refresh(self, request, st):
+        import telegram_owner_client as client
+
+        mirror = self._select_mirror(request)
         try:
             with mirror.locked():
                 _, state = mirror.load()
@@ -668,13 +685,78 @@ class Owner:
         if saved is not None:
             self._write_status(request, st, "refreshed", "REFRESHED", result=saved)
             return
-        await self._sync_mirrors(matches)
+        await self._sync_mirrors([mirror])
         with mirror.locked():
             data, state = mirror.load()
             result = mirror.checkpoint(data, state, request["request_id"], self.clock.utc())
             # Confirm the complete durable pair before publishing its Reply.
             mirror.load()
         self._write_status(request, st, "refreshed", "REFRESHED", result=result)
+
+    async def _download(self, package, request, st):
+        import telegram_owner_client as client
+
+        mirror = self._select_mirror(request)
+        message_id = request["message_id"]
+        if self._optional_inspect(mirror.journal) is not None:
+            raise client._Error("MIRROR_UNAVAILABLE")
+        try:
+            data = mirror._read(mirror.result)
+            if data is not None:
+                mirror._validate(data)
+        except (OSError, ValueError, TypeError, KeyError):
+            raise client._Error("MIRROR_UNAVAILABLE") from None
+        if data is None or not any(row["id"] == message_id and not row.get("deleted")
+                                   for row in data["messages"]):
+            raise client._Error("ATTACHMENT_NOT_FOUND")
+        ready = package / "attachment"
+        body = ready / "body"
+        destination_id = mirror.destination["destination_id"]
+        try:
+            if self._optional_inspect(ready) is None:
+                stage = package / ".attachment-stage"
+                with self.store.lock(self.root / "quota.lock"):
+                    if self._optional_inspect(stage) is not None:
+                        client._private(self.store, stage, "dir")
+                        self.store.remove(stage)
+                    required = client._reservation_size(request, client._json(request), [])
+                    self._reserve_package(package, request, required)
+                with _AttachmentBuffer(client.FILE_LIMIT) as output:
+                    metadata = await self._rpc("download_attachment", mirror.peer,
+                                               message_id=message_id, topic_id=mirror.topic_id,
+                                               file=output, max_bytes=client.FILE_LIMIT)
+                    name, size = metadata["name"], metadata["size"]
+                    if (type(size) is not int or size < 0 or output.tell() != size
+                            or not isinstance(name, str) or not name or Path(name).name != name
+                            or name in (".", "..") or not name.isprintable()):
+                        raise client._Error("ATTACHMENT_DOWNLOAD_FAILED")
+                    with output.getbuffer() as payload:
+                        if len(payload) != size:
+                            raise client._Error("ATTACHMENT_DOWNLOAD_FAILED")
+                        result = {"destination_id": destination_id, "message_id": message_id,
+                                  "name": name, "path": str(body), "size": size,
+                                  "sha256": hashlib.sha256(payload).hexdigest()}
+                        self.store.atomic_write(stage / "body", payload)
+                self.store.atomic_write(stage / "receipt.json", client._json(
+                    {"request_hash": st["request_hash"], "peer": mirror.identity, "result": result}))
+                self.store.publish(stage, ready)
+            client._private(self.store, ready, "dir")
+            client._private(self.store, ready / "receipt.json", "file")
+            saved = client._read_json(self.store, ready / "receipt.json")
+            result = saved["result"]
+            info = client._private(self.store, body, "file")
+            if (saved["request_hash"] != st["request_hash"] or saved["peer"] != mirror.identity
+                    or result["path"] != str(body) or result["destination_id"] != destination_id
+                    or result["message_id"] != message_id or result["size"] != info["size"]
+                    or info["size"] > client.FILE_LIMIT
+                    or hashlib.sha256(client._read_bytes(self.store, body, client.FILE_LIMIT)).hexdigest() != result["sha256"]):
+                raise client._Error("ATTACHMENT_DOWNLOAD_FAILED")
+        except OSError as error:
+            code = "LIMIT_EXCEEDED" if error.errno == errno.EFBIG else "ATTACHMENT_DOWNLOAD_FAILED"
+            raise client._Error(code) from None
+        except (TypeError, KeyError, ValueError):
+            raise client._Error("ATTACHMENT_DOWNLOAD_FAILED") from None
+        self._write_status(request, st, "downloaded", "DOWNLOADED", result=result)
 
     def _set_state(self, state):
         if state != self._state:
@@ -904,7 +986,7 @@ class Owner:
         st.update(request_hash=previous["request_hash"],
                   accepted_at=previous.get("accepted_at", now), updated_at=now,
                   retain_until=None, pace=deepcopy(self._pace), retry_after=retry_after)
-        if state in ("sent", "refreshed", "rejected"):
+        if state in ("sent", "refreshed", "downloaded", "rejected"):
             st["retain_until"] = now + client.WEEK
         elif state == "scheduled":
             st["retain_until"] = st["result"]["at"] + client.WEEK
@@ -970,7 +1052,7 @@ class Owner:
                                 continue
                             st = client._status(self.store, self.root, path.stem)
                             until = st.get("retain_until")
-                            if (st.get("state") not in ("sent", "scheduled", "refreshed", "rejected")
+                            if (st.get("state") not in ("sent", "scheduled", "refreshed", "downloaded", "rejected")
                                     or not client._number(until) or self.clock.utc() < until):
                                 continue
                             package = self.root / "outbox" / path.stem
@@ -1042,23 +1124,27 @@ class Owner:
                 raise client._Error("INVALID_CONFIG")
         return registry
 
-    def _accept(self, package, request, files, registry):
-        """Independently validate originals and replace client copies under quota."""
+    def _reserve_package(self, package, request, required):
         import telegram_owner_client as client
 
-        sources = client._local_deny(request, registry, self.store)
         packages, used, statuses = client._usage(self.store, self.root)
         own_size = sum(self.store.inspect(p)["size"] for p in self.store.list(package)
                        if self.store.inspect(p)["kind"] == "file")
         reserve = package / ".reservation.json"
         if self._optional_inspect(reserve) is not None:
             own_size = max(own_size, client._read_json(self.store, reserve)["bytes"])
-        required = len(client._json(request)) + sum(f["size"] for f in files) + client.JSON_LIMIT + 1024
         if (statuses > client.STATUS_LIMIT or used - own_size + required > client.SPOOL_LIMIT
                 or client._queue_full(self.store, self.root, packages,
                                       limit=client.PACKAGE_LIMIT + 1)):
             raise client._Error("QUEUE_FULL")
         self.store.atomic_write(reserve, client._json({"request_id": request["request_id"], "bytes": required}))
+
+    def _accept(self, package, request, files, registry):
+        """Independently validate originals and replace client copies under quota."""
+        import telegram_owner_client as client
+
+        sources = client._local_deny(request, registry, self.store)
+        self._reserve_package(package, request, client._reservation_size(request, client._json(request), files))
         copies = package / "files"
         if self._optional_inspect(copies) is not None:
             self.store.remove(copies)
@@ -1185,6 +1271,10 @@ class Owner:
                     copies = self._accept(package, request, files, registry)
             if request["operation"] == "refresh":
                 await self._refresh(request, st)
+                return True
+            if request["operation"] == "download":
+                st["result"] = {}
+                await self._download(package, request, st)
                 return True
             if request["schedule"]["remind"]:
                 # This must be durable before upload, including on retry.

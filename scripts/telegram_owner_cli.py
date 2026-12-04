@@ -111,6 +111,10 @@ def emit(reply, args):
     else:
         print(f"{reply.get('request_id') or '-'} {reply['code']}")
         result = reply.get("result", {})
+        if reply["code"] == "DOWNLOADED":
+            print(f"{result['name']} ({result['size']} байт)")
+            print(result["path"])
+            print(f"SHA256 {result['sha256']}")
         if result.get("message"):
             print(result["message"])
         if result.get("updated_at") is not None:
