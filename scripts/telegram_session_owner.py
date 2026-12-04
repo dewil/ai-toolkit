@@ -685,7 +685,7 @@ class Owner:
         if saved is not None:
             self._write_status(request, st, "refreshed", "REFRESHED", result=saved)
             return
-        await self._sync_mirrors(matches)
+        await self._sync_mirrors([mirror])
         with mirror.locked():
             data, state = mirror.load()
             result = mirror.checkpoint(data, state, request["request_id"], self.clock.utc())
