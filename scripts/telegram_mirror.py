@@ -625,7 +625,11 @@ class Mirror:
         return result
 
     def reload_history(self, data, state, rows, request_id, request_hash, now):
+        meta = self._retention(data, state, now)
         before_cursor = self.cursor(data, state)
+        bootstrapping = state.pop("bootstrapping", False)
+        # The live cursor can be ahead of the last regular checkpoint.
+        quiet_through = max(meta["boundary_cursor"], meta["pruned_through"])
         existing = {m["id"]: m for m in data["messages"]}
         versions = state["revisions"]["messages"]
         restored = {}
@@ -645,7 +649,7 @@ class Mirror:
             if old is None:
                 old = existing[mid] = deepcopy(row)
                 versions[str(mid)] = rev
-                if mid <= before_cursor:
+                if mid <= quiet_through:
                     restored[mid] = old
             elif rev >= old_rev:
                 merge_edits([old], {mid: row}, {mid}, revision_ordered=True)
@@ -664,7 +668,7 @@ class Mirror:
         self._validate(prev)
         before = {m["id"]: m for m in prev["messages"]}
         boundary = state["boundary"]
-        if before_cursor == 0:
+        if before_cursor == 0 or bootstrapping:
             before.update(existing)
             boundary = state["boundary"] = deepcopy(data)
         else:
@@ -679,7 +683,6 @@ class Mirror:
         state["checkpoint_id"] = str(uuid.uuid4())
         cursor = self.cursor(data, state)
         state.pop("catchup", None)
-        meta = self._retention(data, state, now)
         meta["boundary_cursor"] = max(meta["boundary_cursor"], last_message_id(boundary))
         result = {"destination_id": self.destination["destination_id"],
                   "cursor": cursor, "checkpoint_id": state["checkpoint_id"],
