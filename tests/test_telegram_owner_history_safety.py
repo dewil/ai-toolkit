@@ -70,10 +70,35 @@ class HistorySafety(Base):
         self.assertIsNone(read_status(self.root, request))
         first = sum(h[3] is False and h[0] == 0 for h in self.tg.hist)
         run(owner.close())
+        self.clock.advance(601)
         owner = self.start()
         run(owner.step())
         self.assertEqual(read_status(self.root, request)['code'], 'HISTORY_RELOADED')
         self.assertEqual(sum(h[3] is False and h[0] == 0 for h in self.tg.hist), first)
+
+    def test_expired_uncommitted_reload_does_not_call_history(self):
+        self.seed('result.json', [10])
+        owner = self.start()
+        self.tg.history_data[1001] = [msg(5), msg(10)]
+        request = self.submit()
+        self.clock.advance(601)
+        before = list(self.tg.hist)
+        run(owner.step())
+        self.assertEqual(read_status(self.root, request)['code'], 'REQUEST_EXPIRED')
+        self.assertEqual(self.tg.hist, before)
+        self.assertEqual(self.ids(), [10])
+
+    def test_retention_uses_a_record_timestamp_and_preserves_a_malformed_future_one(self):
+        self.seed('result.json', [10, 20, 30])
+        now = self.clock.utc()
+        result = self.mirror / 'result.json'
+        data = json.loads(result.read_bytes())
+        data['messages'][0]['loaded_at'] = now - 90 * 86400
+        data['messages'][1]['loaded_at'] = 10 ** 400
+        result.write_text(json.dumps(data))
+        owner = self.start()
+        self.assertEqual(self.ids(), [20, 30])
+        self.assertEqual(owner._mirrors[0].cursor(*owner._mirrors[0].load()), 30)
 
     def test_interrupted_pruning_recovers_without_rewinding_history(self):
         self.seed('result.json', [10])

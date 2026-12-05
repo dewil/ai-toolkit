@@ -295,7 +295,8 @@ _HISTORY_COPIES = ("result.prev.json", "result.pre-migration.json", "result.pre-
 
 
 def _timestamp(value):
-    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+    return (type(value) is int and value >= 0
+            or type(value) is float and math.isfinite(value) and value >= 0)
 
 
 class Mirror:
@@ -465,7 +466,7 @@ class Mirror:
             loaded = row.get("loaded_at", legacy_since)
             if not _timestamp(loaded) or loaded > now + 300:
                 logging.getLogger(__name__).warning("OWNER_RETENTION_INVALID_TIMESTAMP")
-            elif max(loaded, legacy_since) <= now - HISTORY_TTL:
+            elif loaded <= now - HISTORY_TTL:
                 expired.add(row["id"])
         if expired:
             snapshot["messages"] = [r for r in snapshot["messages"] if r["id"] not in expired]

@@ -212,7 +212,7 @@ def _schedule(request, clock):
     return math.floor(dt.timestamp())
 
 
-def _validate(request, clock):
+def _validate(request, clock, *, allow_expired_history=False):
     if not isinstance(request, dict) or not _uuid(request.get("request_id")):
         raise _Error("INVALID_REQUEST")
     try:
@@ -223,9 +223,9 @@ def _validate(request, clock):
         if (not _number(created) or not _number(expires) or created > clock.utc() + 5
                 or not created < expires <= created + WEEK):
             raise _Error("INVALID_REQUEST")
-        if clock.utc() >= expires:
-            raise _Error("REQUEST_EXPIRED")
         operation = request["operation"]
+        if clock.utc() >= expires and not (allow_expired_history and operation == "reload_history"):
+            raise _Error("REQUEST_EXPIRED")
         if operation in ("refresh", "download", "reload_history"):
             if operation == "refresh" and request["checkpoint"] is not True:
                 raise _Error("INVALID_REQUEST")

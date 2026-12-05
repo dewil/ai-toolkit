@@ -721,7 +721,7 @@ class Owner:
             mirror.load()
         self._write_status(request, st, "refreshed", "REFRESHED", result=result)
 
-    async def _reload_history(self, package, request, st):
+    async def _reload_history(self, package, request, st, *, allow_rpc):
         import telegram_owner_client as client
 
         mirror = self._select_mirror(request)
@@ -729,11 +729,16 @@ class Owner:
         with mirror.locked():
             _, state = mirror.load()
             saved = state.get("reloads", {}).get(request_id)
-        if saved is not None:
+        if (saved is not None
+                and self.clock.utc() < saved["result"]["updated_at"] + 7 * 86400):
             if saved["request_hash"] != st["request_hash"]:
                 raise client._Error("REQUEST_ID_CONFLICT")
             self._write_status(request, st, "refreshed", "HISTORY_RELOADED", result=saved["result"])
-            return
+            return True
+        if self.clock.utc() >= request["expires_at"]:
+            raise client._Error("REQUEST_EXPIRED")
+        if not allow_rpc:
+            return False
         now = self._history_time()
         if now is None or now < state.get("retention", {}).get("checked_at", 0):
             raise client._Error("HISTORY_CLOCK_UNAVAILABLE")
@@ -786,7 +791,7 @@ class Owner:
                 self.store.atomic_write(progress_path, tracking)
             if not complete:
                 self._write_status(request, st, "queued", "QUEUED")
-                return
+                return True
         now = self._history_time()
         if now is None:
             raise client._Error("HISTORY_CLOCK_UNAVAILABLE")
@@ -808,6 +813,7 @@ class Owner:
                 raise client._Error("HISTORY_CLOCK_UNAVAILABLE")
             result = mirror.reload_history(data, state, staged_rows(), request_id, st["request_hash"], now)
         self._write_status(request, st, "refreshed", "HISTORY_RELOADED", result=result)
+        return True
 
     async def _download(self, package, request, st):
         import telegram_owner_client as client
@@ -1384,11 +1390,14 @@ class Owner:
                     raise client._Error("INVALID_REQUEST")
                 if request.get("account") != self.account:
                     raise client._Error("ACCOUNT_NOT_MANAGED")
-                if not allow_rpc:
+                if not allow_rpc and request.get("operation") == "reload_history" and not self._mirrors:
+                    # Wait for the registered mirror to resolve before assuming no commit.
+                    return False
+                if not allow_rpc and request.get("operation") != "reload_history":
                     if client._number(request.get("expires_at")) and self.clock.utc() >= request["expires_at"]:
                         raise client._Error("REQUEST_EXPIRED")
                     return False
-                _, files = client._validate(request, self.clock)
+                _, files = client._validate(request, self.clock, allow_expired_history=True)
                 if request["operation"] == "send":
                     at = client._schedule(request, self.clock)
                     if request["schedule"]["remind"]:
@@ -1406,8 +1415,7 @@ class Owner:
                 return True
             if request["operation"] == "reload_history":
                 st["result"] = {}
-                await self._reload_history(package, request, st)
-                return True
+                return await self._reload_history(package, request, st, allow_rpc=allow_rpc)
             if request["schedule"]["remind"]:
                 # This must be durable before upload, including on retry.
                 st = self._write_status(request, st, "queued", "QUEUED")
