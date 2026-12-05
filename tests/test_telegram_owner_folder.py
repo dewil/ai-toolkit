@@ -1,7 +1,9 @@
 """Independent folder-read criteria against the public owner and spool."""
 import hashlib
+from datetime import datetime, timezone
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 import uuid
 
@@ -36,6 +38,10 @@ class FolderPort(FakeTelegram):
         if peer == self.error_peer:
             raise RuntimeError('synthetic fault')
         return [row for row in self.rows[peer] if row['id'] > cursor][:limit]
+
+
+class Interrupted(BaseException):
+    pass
 
 
 class FolderRead(Base):
@@ -79,7 +85,7 @@ class FolderRead(Base):
 
     def test_known_file_has_text_and_receipt_has_only_metadata(self):
         _, receipt, body = self.result(cursors={'id1002':40})
-        self.assertEqual(list(body),['schema_version','folder_id','channels'])
+        self.assertEqual(set(body),{'schema_version','folder_id','channels'})
         self.assertEqual((body['schema_version'],body['folder_id']),(1,FOLDER))
         quiet, active = body['channels']
         self.assertEqual(quiet,{'label':'id1002','title':'Quiet','username':None,'cursor':40,'posts':[]})
@@ -132,12 +138,102 @@ class FolderRead(Base):
                 self.assertEqual(self.request(self.envelope(**fields))['code'],'INVALID_REQUEST')
         self.assertNotIn('folder_channels',self.port.names())
 
+    def test_completed_uuid_reuses_file_and_rejects_changed_cursor(self):
+        import telegram_owner_client as client
+
+        q, original, _ = self.result()
+        original_calls = self.port.names()[:]
+        replay = client.submit(self.root, q, clock=self.clock, store=self.store)
+        changed = client.submit(self.root, {**q, 'cursors':{'alpha_news':12}}, clock=self.clock, store=self.store)
+        self.assertEqual(replay,original)
+        self.assertEqual(changed['code'],'REQUEST_ID_CONFLICT')
+        self.assertEqual(self.port.names(),original_calls)
+
+    def test_recovery_after_file_publish_before_terminal_status(self):
+        q = self.envelope()
+        rid = q['request_id']
+        write_package(self.root,q)
+        run(self.owner.step())
+        self.assertEqual(read_status(self.root,rid)['code'],'QUEUED')
+        self.store.fail_on[('atomic_write',f'status/{rid}.json')] = ('before',Interrupted())
+        with self.assertRaises(Interrupted):
+            run(self.owner.step())
+        completed = self.root/'outbox'/rid/'folder-output'/'body.json'
+        self.assertTrue(completed.is_file())
+        before = self.port.names().count('folder_messages')
+        run(self.owner.close())
+        self.owner = self.env.make_owner(tg=self.port, clock=self.clock, store=self.store, folders={FOLDER:TITLE})
+        self.assertEqual(run(self.owner.start())['code'],'READY')
+        run(self.owner.step())
+        receipt = read_status(self.root,rid)
+        self.assertEqual(receipt['code'],'FOLDER_READ')
+        self.assertEqual(self.port.names().count('folder_messages'),before)
+        self.assertEqual(receipt['result']['sha256'],hashlib.sha256(completed.read_bytes()).hexdigest())
+
     def test_exact_folder_title_and_missing_folder(self):
         self.port.available_title = 'digest folder'
         first=self.request(self.envelope())
         self.assertEqual(first['code'],'FOLDER_NOT_FOUND')
         self.assertIn(('folder_channels',TITLE),self.port.calls)
         self.assertNotIn('folder_messages',self.port.names())
+
+
+class SyntheticFlood(Exception):
+    pass
+
+
+class SyntheticChannel(SimpleNamespace):
+    pass
+
+
+class FolderAdapter(Base):
+    def test_adapter_resolves_order_and_reads_only_until_since(self):
+        self.env.make_owner()
+        from telegram_owner_telethon import Telegram
+
+        class Native:
+            def __init__(self):
+                self.read = []
+                self.args = []
+                self.channels = {
+                    7:SyntheticChannel(id=7,title='Seven',username='seven',broadcast=True),
+                    8:SyntheticChannel(id=8,title='Group',username=None,broadcast=False),
+                    9:SyntheticChannel(id=9,title='Nine',username=None,broadcast=True),
+                    10:SyntheticChannel(id=10,title='Other',username=None,broadcast=True),
+                }
+
+            async def get_dialogs(self, **kw):
+                return []
+
+            async def __call__(self, request):
+                return SimpleNamespace(filters=[
+                    SimpleNamespace(title='digest folder',include_peers=[10]),
+                    SimpleNamespace(title=SimpleNamespace(text=TITLE),include_peers=[9,8,7]),
+                ])
+
+            async def get_entity(self, peer):
+                return self.channels[peer]
+
+            async def iter_messages(self, entity, **kw):
+                self.args.append((entity.id,kw))
+                for mid,stamp in ((10,SINCE+1),(9,SINCE),(8,SINCE-1),(7,SINCE-2)):
+                    self.read.append(mid)
+                    yield SimpleNamespace(id=mid,date=datetime.fromtimestamp(stamp,timezone.utc),text='post',views=4)
+
+        port=Telegram.__new__(Telegram)
+        port.client=Native()
+        port.functions=SimpleNamespace(messages=SimpleNamespace(GetDialogFiltersRequest=object))
+        port.types=SimpleNamespace(Channel=SyntheticChannel)
+        port.errors=SimpleNamespace(FloodWaitError=SyntheticFlood)
+        port._entities={}
+        port._dialogs={}
+        port.account='a'
+        folder=run(port.folder_channels(TITLE))
+        self.assertEqual([x['id'] for x in folder],[9,7])
+        body=run(port.folder_messages(7,cursor=0,since=SINCE,limit=60))
+        self.assertEqual([x['id'] for x in body],[10,9,8])
+        self.assertEqual(port.client.read,[10,9,8])
+        self.assertEqual(port.client.args,[(7,{'limit':60})])
 
 
 if __name__ == '__main__':

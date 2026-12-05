@@ -224,9 +224,20 @@ def _validate(request, clock, *, allow_expired_history=False):
                 or not created < expires <= created + WEEK):
             raise _Error("INVALID_REQUEST")
         operation = request["operation"]
-        if clock.utc() >= expires and not (allow_expired_history and operation == "reload_history"):
+        if clock.utc() >= expires and not (allow_expired_history and operation in ("reload_history", "read_folder")):
             raise _Error("REQUEST_EXPIRED")
-        if operation in ("refresh", "download", "reload_history"):
+        if operation == "read_folder":
+            cursors = request["cursors"]
+            if (set(request) != {"schema_version", "request_id", "operation", "account", "created_at",
+                                 "expires_at", "folder_id", "since", "cursors"}
+                    or not _account(request["folder_id"])
+                    or type(request["since"]) is not int or not 0 <= request["since"] <= created + 5
+                    or not isinstance(cursors, dict) or len(cursors) > 256
+                    or any(not re.fullmatch(r"[A-Za-z0-9_]{1,64}", k)
+                           or type(v) is not int or not 0 <= v < 2**63 for k, v in cursors.items())):
+                raise _Error("INVALID_REQUEST")
+            files = []
+        elif operation in ("refresh", "download", "reload_history"):
             if operation == "refresh" and request["checkpoint"] is not True:
                 raise _Error("INVALID_REQUEST")
             if operation == "download":
