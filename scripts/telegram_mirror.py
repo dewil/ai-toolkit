@@ -8,6 +8,8 @@ from contextlib import contextmanager
 from copy import deepcopy
 import fcntl
 import json
+import logging
+import math
 import os
 from pathlib import Path
 import uuid
@@ -288,16 +290,25 @@ def revision(record):
     return [int(record.get("edited_unixtime") or record.get("date_unixtime") or 0), 0]
 
 
+HISTORY_TTL = 90 * 86400
+_HISTORY_COPIES = ("result.prev.json", "result.pre-migration.json", "result.pre-repair.json")
+
+
+def _timestamp(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
 class Mirror:
     """One registered destination; all filesystem effects use the injected Store.
 
     The journal commits result, revisions and the checkpoint boundary together.
     A failed pair write remains unavailable to readers until replay under lock.
-    No cursor is stored: every history boundary comes from the durable export.
+    The retention state keeps the last cursor even when the export is empty.
     """
 
-    def __init__(self, destination, peer, store):
+    def __init__(self, destination, peer, store, *, retention_time=None):
         self.destination, self.peer, self.store = destination, peer, store
+        self.retention_time = retention_time
         self.directory = destination["path"]
         self.result = self.directory / "result.json"
         self.state_path = self.directory / ".telegram-owner-state.json"
@@ -403,20 +414,100 @@ class Mirror:
         return data, state
 
     def _finish(self, pending):
+        backups = pending.get("backups", {})
+        if not isinstance(backups, dict) or set(backups) - set(_HISTORY_COPIES):
+            raise ValueError("MIRROR_INVALID")
+        for snapshot in backups.values():
+            self._validate(snapshot)
+        for name, snapshot in backups.items():
+            self.store.atomic_write(self.directory / name, _json(snapshot))
         if pending["prev"] is not None:
             self.store.atomic_write(self.directory / "result.prev.json", _json(pending["prev"]))
         self.store.atomic_write(self.result, _json(pending["result"]))
         self.store.atomic_write(self.state_path, _json(pending["state"]))
         self.store.remove(self.journal)
 
-    def commit(self, data, state, *, prev=None):
+    def _retention(self, data, state, now):
+        if "retention" not in state:
+            if not _timestamp(now):
+                return None
+            state["retention"] = {"legacy_since": now, "checked_at": now,
+                                  "cursor": last_message_id(data), "pruned_through": 0,
+                                  "boundary_cursor": last_message_id(state["boundary"])}
+        record = state["retention"]
+        if (not isinstance(record, dict)
+                or any(not _timestamp(record.get(k)) for k in ("legacy_since", "checked_at"))
+                or any(type(record.get(k)) is not int or record[k] < 0
+                       for k in ("cursor", "pruned_through", "boundary_cursor"))):
+            raise ValueError("MIRROR_INVALID_RETENTION")
+        record["cursor"] = max(record["cursor"], last_message_id(data))
+        return record
+
+    def commit(self, data, state, *, prev=None, backups=None):
+        now = self.retention_time() if self.retention_time is not None else None
+        self._retention(data, state, now)
         pending = {"result": data, "state": state, "prev": prev}
+        if backups:
+            pending["backups"] = backups
         self.store.atomic_write(self.journal, _json(pending))
         self._finish(pending)
 
     @staticmethod
-    def cursor(data):
-        return last_message_id(data)
+    def cursor(data, state=None):
+        stored = state.get("retention", {}).get("cursor", 0) if state is not None else 0
+        if type(stored) is not int or stored < 0:
+            raise ValueError("MIRROR_INVALID_RETENTION")
+        return max(last_message_id(data), stored)
+
+    def _expire_snapshot(self, snapshot, now, legacy_since):
+        expired = set()
+        for row in snapshot["messages"]:
+            loaded = row.get("loaded_at", legacy_since)
+            if not _timestamp(loaded) or loaded > now + 300:
+                logging.getLogger(__name__).warning("OWNER_RETENTION_INVALID_TIMESTAMP")
+            elif max(loaded, legacy_since) <= now - HISTORY_TTL:
+                expired.add(row["id"])
+        if expired:
+            snapshot["messages"] = [r for r in snapshot["messages"] if r["id"] not in expired]
+        return expired
+
+    def expire(self, now, started_at):
+        try:
+            self.store.inspect(self.result)
+        except FileNotFoundError:
+            return False
+        with self.locked():
+            data, state = self.load()
+            before = deepcopy(state)
+            meta = self._retention(data, state, now)
+            if meta is None or now < meta["checked_at"]:
+                logging.getLogger(__name__).warning("OWNER_RETENTION_CLOCK_UNAVAILABLE")
+                return False
+            if meta["checked_at"] < started_at and now - meta["checked_at"] > 7 * 86400:
+                meta["checked_at"] = now
+                self.commit(data, state)
+                return True
+            copies = {}
+            for name in _HISTORY_COPIES:
+                snapshot = self._read(self.directory / name)
+                if snapshot is None:
+                    continue
+                self._validate(snapshot)
+                if self._expire_snapshot(snapshot, now, meta["legacy_since"]):
+                    copies[name] = snapshot
+            self._validate(state["boundary"])
+            self._expire_snapshot(state["boundary"], now, meta["legacy_since"])
+            expired = self._expire_snapshot(data, now, meta["legacy_since"])
+            if expired:
+                meta["pruned_through"] = max(meta["pruned_through"], max(expired))
+                for message_id in expired:
+                    state["revisions"]["messages"].pop(str(message_id), None)
+            if now - meta["checked_at"] >= 86400 or expired or copies:
+                meta["checked_at"] = now
+            if expired or copies or state != before:
+                self.commit(data, state, backups=copies)
+                return True
+        return False
 
     def merge(self, data, state, event):
         """Return True if an orphan topic patch requires catch-up."""
@@ -431,6 +522,9 @@ class Mirror:
             if not _id(mid):
                 raise ValueError("MIRROR_INVALID_EVENT")
             old = records.get(mid)
+            if (old is None and name == "messages"
+                    and mid <= state.get("retention", {}).get("pruned_through", 0)):
+                continue
             old_rev = versions.get(str(mid), revision(old or {}))
             if list(rev) <= old_rev:
                 continue
@@ -439,6 +533,7 @@ class Mirror:
                     old = {"id": mid, "type": "message", "text": "",
                            "date": "", "date_unixtime": str(int(rev[0]))}
                     records[mid] = old
+                    self._stamp_message(old, state)
                 old["deleted"] = True
             elif kind == "topic":
                 if old is None and not {"id", "title", "date", "date_unixtime", "icon_color"} <= record.keys():
@@ -446,16 +541,24 @@ class Mirror:
                 records[mid] = {**(old or {}), **deepcopy(record)}
             elif old is None:
                 records[mid] = deepcopy(record)
+                self._stamp_message(records[mid], state)
             else:
                 # Keep snapshot's edit_history/media policy. Explicit event
                 # revisions order multiple changes inside the same second.
                 merge_edits([old], {mid: record}, {mid}, revision_ordered=kind == "edit")
                 for key, value in record.items():
-                    if key not in EDIT_TEXT_KEYS + EDIT_MEDIA_KEYS + ("edit_history",):
+                    if key not in EDIT_TEXT_KEYS + EDIT_MEDIA_KEYS + ("edit_history", "loaded_at"):
                         old[key] = deepcopy(value)
             versions[str(mid)] = list(rev)
         data[name] = sorted(records.values(), key=lambda r: r["id"])
         return False
+
+    def _stamp_message(self, record, state):
+        record.pop("loaded_at", None)
+        if self.retention_time is not None:
+            now = self.retention_time()
+            checked = state.get("retention", {}).get("checked_at", 0)
+            record["loaded_at"] = now if _timestamp(now) and now >= checked else None
 
     def merge_history(self, data, state, history, recent, cursor):
         needs_catchup = False
@@ -466,7 +569,7 @@ class Mirror:
             event = row if row.get("kind") == "topic" else {
                 "kind": "new", "record": row, "revision": revision(row)}
             needs_catchup = self.merge(data, state, event) or needs_catchup
-        history_boundary = self.cursor(data)
+        history_boundary = self.cursor(data, state)
         message_ids = {m["id"] for m in data["messages"]}
         seen = set()
         for row in recent:
@@ -491,20 +594,87 @@ class Mirror:
     def checkpoint(self, data, state, request_id, updated_at):
         boundary = state["boundary"]
         prev = None
-        if self.cursor(data) > self.cursor(boundary):
+        cursor = self.cursor(data, state)
+        meta = state.get("retention")
+        last_boundary = self.cursor(boundary) if meta is None else meta["boundary_cursor"]
+        if cursor > last_boundary:
             prev = boundary
             state["boundary"] = deepcopy(data)
+            if meta is not None:
+                meta["boundary_cursor"] = cursor
             state["checkpoint_id"] = str(uuid.uuid4())
         elif state["checkpoint_id"] is None:
             state["checkpoint_id"] = str(uuid.uuid4())
         result = {"destination_id": self.destination["destination_id"],
-                  "cursor": self.cursor(data), "checkpoint_id": state["checkpoint_id"],
+                  "cursor": cursor, "checkpoint_id": state["checkpoint_id"],
                   "updated_at": updated_at}
         # A crash after committing the pair but before status must not let the
         # same request move the boundary again when newer events have arrived.
         state["refreshes"] = {rid: reply for rid, reply in state.get("refreshes", {}).items()
                               if reply["updated_at"] >= updated_at - 7 * 86400}
         state["refreshes"][request_id] = result
+        self.commit(data, state, prev=prev)
+        return result
+
+    def reload_history(self, data, state, rows, request_id, request_hash, now):
+        before_cursor = self.cursor(data, state)
+        existing = {m["id"]: m for m in data["messages"]}
+        versions = state["revisions"]["messages"]
+        restored = {}
+        fetched = set()
+        for row in rows:
+            if row.get("kind") == "topic":
+                if self.merge(data, state, row):
+                    raise ValueError("MIRROR_TOPIC_ROOT_MISSING")
+                continue
+            mid = row["id"]
+            if not _id(mid):
+                raise ValueError("MIRROR_INVALID_EVENT")
+            fetched.add(mid)
+            old = existing.get(mid)
+            rev = revision(row)
+            old_rev = versions.get(str(mid), revision(old or {}))
+            if old is None:
+                old = existing[mid] = deepcopy(row)
+                versions[str(mid)] = rev
+                if mid <= before_cursor:
+                    restored[mid] = old
+            elif rev >= old_rev:
+                merge_edits([old], {mid: row}, {mid}, revision_ordered=True)
+                for key, value in row.items():
+                    if key not in EDIT_TEXT_KEYS + EDIT_MEDIA_KEYS + ("edit_history", "loaded_at"):
+                        old[key] = deepcopy(value)
+                versions[str(mid)] = rev
+            old["loaded_at"] = now
+        data["messages"] = sorted(existing.values(), key=lambda row: row["id"])
+        self._validate(data)
+        prev = self._read(self.directory / "result.prev.json")
+        if prev is None:
+            prev = deepcopy(state["boundary"])
+        self._validate(prev)
+        before = {m["id"]: m for m in prev["messages"]}
+        if before_cursor == 0:
+            before.update(existing)
+        else:
+            for mid, row in restored.items():
+                before.setdefault(mid, row)
+        # Renew the lifetime of baseline entries for fetched messages too.
+        # Otherwise their earlier expiry would make restored text look new.
+        for mid in fetched & before.keys():
+            before[mid]["loaded_at"] = now
+        prev["messages"] = sorted(before.values(), key=lambda row: row["id"])
+        state["boundary"] = deepcopy(data)
+        state["checkpoint_id"] = str(uuid.uuid4())
+        cursor = self.cursor(data, state)
+        state.pop("catchup", None)
+        meta = self._retention(data, state, now)
+        meta["boundary_cursor"] = cursor
+        result = {"destination_id": self.destination["destination_id"],
+                  "cursor": cursor, "checkpoint_id": state["checkpoint_id"],
+                  "updated_at": now, "message_count": len(fetched)}
+        state["reloads"] = {rid: saved for rid, saved in state.get("reloads", {}).items()
+                            if saved["result"]["updated_at"] >= now - 7 * 86400}
+        state["reloads"][request_id] = {"request_hash": request_hash, "result": result}
         self.commit(data, state, prev=prev)
         return result
 

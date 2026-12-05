@@ -115,6 +115,8 @@ def emit(reply, args):
             print(f"{result['name']} ({result['size']} байт)")
             print(result["path"])
             print(f"SHA256 {result['sha256']}")
+        if reply["code"] == "HISTORY_RELOADED":
+            print(f"Сообщений получено: {result['message_count']}, курсор: {result['cursor']}")
         if result.get("message"):
             print(result["message"])
         if result.get("updated_at") is not None:
