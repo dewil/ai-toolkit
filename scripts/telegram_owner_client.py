@@ -212,7 +212,7 @@ def _schedule(request, clock):
     return math.floor(dt.timestamp())
 
 
-def _validate(request, clock):
+def _validate(request, clock, *, allow_expired_history=False):
     if not isinstance(request, dict) or not _uuid(request.get("request_id")):
         raise _Error("INVALID_REQUEST")
     try:
@@ -223,10 +223,10 @@ def _validate(request, clock):
         if (not _number(created) or not _number(expires) or created > clock.utc() + 5
                 or not created < expires <= created + WEEK):
             raise _Error("INVALID_REQUEST")
-        if clock.utc() >= expires:
-            raise _Error("REQUEST_EXPIRED")
         operation = request["operation"]
-        if operation in ("refresh", "download"):
+        if clock.utc() >= expires and not (allow_expired_history and operation == "reload_history"):
+            raise _Error("REQUEST_EXPIRED")
+        if operation in ("refresh", "download", "reload_history"):
             if operation == "refresh" and request["checkpoint"] is not True:
                 raise _Error("INVALID_REQUEST")
             if operation == "download":
@@ -234,6 +234,11 @@ def _validate(request, clock):
                 if (set(request) != {"schema_version", "request_id", "operation", "account",
                                      "created_at", "expires_at", "message_id", selector_key}
                         or type(request["message_id"]) is not int or request["message_id"] <= 0):
+                    raise _Error("INVALID_REQUEST")
+            if operation == "reload_history":
+                selector_key = "destination_id" if "destination_id" in request else "selector"
+                if set(request) != {"schema_version", "request_id", "operation", "account",
+                                    "created_at", "expires_at", selector_key}:
                     raise _Error("INVALID_REQUEST")
             if "destination_id" in request:
                 if not isinstance(request["destination_id"], str) or not request["destination_id"] or "selector" in request:

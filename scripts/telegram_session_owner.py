@@ -39,6 +39,7 @@ WATCHDOG_TIMEOUT = 300
 HISTORY_PAGE_SIZE = 100
 MIN_FAILURE_UPTIME = 60  # With RestartSec=15: at most 4 starts per 300s.
 SWEEP_INTERVAL = 30
+HISTORY_SWEEP_INTERVAL = 3600
 OUTBOX_SETTLE_SECONDS = 2
 TERMINAL_STATES = frozenset(("sent", "scheduled", "refreshed", "downloaded", "rejected", "unknown"))
 
@@ -371,6 +372,9 @@ class Owner:
         self._outbox_stamp = None
         self._outbox_paths = ()
         self._sweep_at = 0
+        self._history_sweep_at = 0
+        self._history_start_utc = 0
+        self._history_start_mono = 0
         self._sweep_cursor = {"tmp": "", "status": ""}
         self._destinations = []
         self._mirrors = []
@@ -549,7 +553,8 @@ class Owner:
                             or type(peer.get("id")) is not int or peer["id"] <= 0):
                         raise _StartError("INVALID_CONFIG")
                     resolved[target] = peer
-                self._mirrors.append(Mirror(destination, resolved[target], self.store))
+                self._mirrors.append(Mirror(destination, resolved[target], self.store,
+                                            retention_time=self._history_time))
         await self._sync_mirrors([m for m in self._mirrors if m.topic_id is None])
         if self._pending_events:
             self._apply_events()
@@ -570,7 +575,7 @@ class Owner:
             for mirror in group:
                 with mirror.locked():
                     data, state = mirror.load()
-                    cursor = mirror.cursor(data)
+                    cursor = mirror.cursor(data, state)
                     catchup = state.get("catchup", {})
                     cursors.append(catchup.get("after_id", cursor))
                     boundaries.append(catchup.get("from_id", cursor))
@@ -598,7 +603,7 @@ class Owner:
                             state["bootstrapping"] = True
                         if mirror.merge_history(data, state, history, [], boundary):
                             raise ValueError("MIRROR_TOPIC_ROOT_MISSING")
-                        cursor = next_id if next_id is not None else mirror.cursor(data)
+                        cursor = next_id if next_id is not None else mirror.cursor(data, state)
                         # Raw service ids can exceed exported topic/root ids.
                         # Keep scanning progress and the original merge boundary
                         # durable without changing the export's cursor semantics.
@@ -619,14 +624,37 @@ class Owner:
             for mirror in group:
                 with mirror.locked():
                     data, state = mirror.load()
-                    if mirror.merge_history(data, state, [], recent, mirror.cursor(data)):
+                    if mirror.merge_history(data, state, [], recent, mirror.cursor(data, state)):
                         raise ValueError("MIRROR_TOPIC_ROOT_MISSING")
                     # Keep the original full-bootstrap checkpoint boundary,
                     # even if initial history spanned several process starts.
                     if state.pop("bootstrapping", False):
                         state["boundary"] = deepcopy(data)
+                        if "retention" in state:
+                            state["retention"]["boundary_cursor"] = mirror.cursor(data, state)
                     state.pop("catchup", None)
                     mirror.commit(data, state)
+
+    def _history_time(self):
+        now = self.clock.utc()
+        elapsed = self.clock.monotonic() - self._history_start_mono
+        if (type(now) not in (int, float) or not math.isfinite(now) or now < 0
+                or elapsed < 0 or abs(now - self._history_start_utc - elapsed) > 300):
+            return None
+        return now
+
+    def _expire_histories(self):
+        now = self._history_time()
+        if now is None:
+            logging.getLogger(__name__).warning("OWNER_RETENTION_CLOCK_UNAVAILABLE")
+            return False
+        progress = False
+        for index, mirror in enumerate(self._mirrors, 1):
+            try:
+                progress = mirror.expire(now, self._history_start_utc) or progress
+            except (OSError, ValueError, TypeError, KeyError):
+                logging.getLogger(__name__).warning("OWNER_RETENTION_FAILED destination_index=%d", index)
+        return progress
 
     def _apply_events(self):
         if any(e["kind"] == "overflow" for e in self._pending_events):
@@ -692,6 +720,100 @@ class Owner:
             # Confirm the complete durable pair before publishing its Reply.
             mirror.load()
         self._write_status(request, st, "refreshed", "REFRESHED", result=result)
+
+    async def _reload_history(self, package, request, st, *, allow_rpc):
+        import telegram_owner_client as client
+
+        mirror = self._select_mirror(request)
+        request_id = request["request_id"]
+        with mirror.locked():
+            _, state = mirror.load()
+            saved = state.get("reloads", {}).get(request_id)
+        if (saved is not None
+                and self.clock.utc() < saved["result"]["updated_at"] + 7 * 86400):
+            if saved["request_hash"] != st["request_hash"]:
+                raise client._Error("REQUEST_ID_CONFLICT")
+            self._write_status(request, st, "refreshed", "HISTORY_RELOADED", result=saved["result"])
+            return True
+        if self.clock.utc() >= request["expires_at"]:
+            raise client._Error("REQUEST_EXPIRED")
+        if not allow_rpc:
+            return False
+        now = self._history_time()
+        if now is None or now < state.get("retention", {}).get("checked_at", 0):
+            raise client._Error("HISTORY_CLOCK_UNAVAILABLE")
+        stage = package / "history-reload"
+        progress_path = stage / "progress.json"
+        identity = {"peer": mirror.identity, "path": str(mirror.directory),
+                    "request_hash": st["request_hash"]}
+        progress = {**identity, "after": 0, "pages": 0, "complete": False}
+        if self._optional_inspect(progress_path) is not None:
+            client._private(self.store, stage, "dir")
+            client._private(self.store, progress_path, "file")
+            progress = client._read_json(self.store, progress_path)
+            if (not isinstance(progress, dict)
+                    or any(progress.get(k) != v for k, v in identity.items())
+                    or any(type(progress.get(k)) is not int or progress[k] < 0 for k in ("after", "pages"))
+                    or type(progress.get("complete")) is not bool):
+                raise client._Error("HISTORY_STAGE_INVALID")
+        if not progress["complete"]:
+            topic_args = {}
+            if mirror.topic_id is not None:
+                topic_args["topic_id"] = mirror.topic_id
+                if progress["pages"] == 0 and not await self._rpc("resolve_topic", mirror.peer, **topic_args):
+                    raise client._Error("TOPIC_NOT_AVAILABLE")
+            after = progress["after"]
+            try:
+                rows = await self._rpc("history", mirror.peer, after_id=after, limit=HISTORY_PAGE_SIZE,
+                                       download_media=False, **topic_args)
+            except (Disconnected, FloodWait, client._Error):
+                raise
+            except Exception:
+                raise client._Error("HISTORY_RELOAD_FAILED") from None
+            if topic_args and not mirror.topic_records_match(rows):
+                raise client._Error("TOPIC_SCOPE_MISMATCH")
+            next_id = getattr(rows, "next_id", None)
+            if next_id is None:
+                next_id = max((row["record"] if row.get("kind") == "topic" else row)["id"]
+                              for row in rows) if rows else after
+            complete = getattr(rows, "complete", len(rows) < HISTORY_PAGE_SIZE)
+            if type(next_id) is not int or next_id < after or (not complete and next_id == after):
+                raise client._Error("HISTORY_NO_PROGRESS")
+            page = stage / f"page-{progress['pages']}.json"
+            payload = client._json(rows)
+            progress.update(after=next_id, pages=progress["pages"] + 1, complete=bool(complete))
+            tracking = client._json(progress)
+            with self.store.lock(self.root / "quota.lock"):
+                _, used, _ = client._usage(self.store, self.root)
+                if used + len(payload) + len(tracking) > client.SPOOL_LIMIT:
+                    raise client._Error("QUEUE_FULL")
+                self.store.atomic_write(page, payload)
+                self.store.atomic_write(progress_path, tracking)
+            if not complete:
+                self._write_status(request, st, "queued", "QUEUED")
+                return True
+        now = self._history_time()
+        if now is None:
+            raise client._Error("HISTORY_CLOCK_UNAVAILABLE")
+        if now >= request["expires_at"]:
+            raise client._Error("REQUEST_EXPIRED")
+
+        def staged_rows():
+            for index in range(progress["pages"]):
+                page = stage / f"page-{index}.json"
+                client._private(self.store, page, "file")
+                rows = json.loads(client._read_bytes(self.store, page, client.SPOOL_LIMIT))
+                if not isinstance(rows, list) or mirror.topic_id is not None and not mirror.topic_records_match(rows):
+                    raise client._Error("HISTORY_STAGE_INVALID")
+                yield from rows
+
+        with mirror.locked():
+            data, state = mirror.load()
+            if now < state.get("retention", {}).get("checked_at", 0):
+                raise client._Error("HISTORY_CLOCK_UNAVAILABLE")
+            result = mirror.reload_history(data, state, staged_rows(), request_id, st["request_hash"], now)
+        self._write_status(request, st, "refreshed", "HISTORY_RELOADED", result=result)
+        return True
 
     async def _download(self, package, request, st):
         import telegram_owner_client as client
@@ -801,9 +923,13 @@ class Owner:
                 self._degraded_reason = ("local", None)
                 self._heartbeat("degraded")
             self._load_pace()
+            self._history_start_utc = self.clock.utc()
+            self._history_start_mono = self.clock.monotonic()
             self._telegram = self.telegram_factory()
             await self._rpc("connect")
             await self._catch_up()
+            self._expire_histories()
+            self._history_sweep_at = self.clock.monotonic() + HISTORY_SWEEP_INTERVAL
             self._heartbeat("ready")
             self._reconnect_needed = False
             # A new ownership interval always recovers from durable statuses.
@@ -844,6 +970,9 @@ class Owner:
                 # Include unsuccessful/busy sweeps in the rate limit.
                 self._sweep_at = now + SWEEP_INTERVAL
                 progress = self._sweep()
+            if now >= self._history_sweep_at:
+                self._history_sweep_at = now + HISTORY_SWEEP_INTERVAL
+                progress = self._expire_histories() or progress
             if self.clock.monotonic() >= self._retry_at:
                 if self._state == "degraded":
                     self._step_recovering = True
@@ -1003,6 +1132,11 @@ class Owner:
         if len(data) > client.JSON_LIMIT:
             raise client._Error("QUEUE_FULL")
         with self.store.lock(self.root / "quota.lock"):
+            if request.get("operation") == "reload_history" and state in TERMINAL_STATES:
+                stage = self.root / "outbox" / st["request_id"] / "history-reload"
+                if self._optional_inspect(stage) is not None:
+                    client._private(self.store, stage, "dir")
+                    self.store.remove(stage)
             self.store.atomic_write(self.root / "status" / f"{st['request_id']}.json", data)
             if state in TERMINAL_STATES:
                 self._terminal_ids.add(st["request_id"])
@@ -1256,11 +1390,14 @@ class Owner:
                     raise client._Error("INVALID_REQUEST")
                 if request.get("account") != self.account:
                     raise client._Error("ACCOUNT_NOT_MANAGED")
-                if not allow_rpc:
+                if not allow_rpc and request.get("operation") == "reload_history" and not self._mirrors:
+                    # Wait for the registered mirror to resolve before assuming no commit.
+                    return False
+                if not allow_rpc and request.get("operation") != "reload_history":
                     if client._number(request.get("expires_at")) and self.clock.utc() >= request["expires_at"]:
                         raise client._Error("REQUEST_EXPIRED")
                     return False
-                _, files = client._validate(request, self.clock)
+                _, files = client._validate(request, self.clock, allow_expired_history=True)
                 if request["operation"] == "send":
                     at = client._schedule(request, self.clock)
                     if request["schedule"]["remind"]:
@@ -1276,6 +1413,9 @@ class Owner:
                 st["result"] = {}
                 await self._download(package, request, st)
                 return True
+            if request["operation"] == "reload_history":
+                st["result"] = {}
+                return await self._reload_history(package, request, st, allow_rpc=allow_rpc)
             if request["schedule"]["remind"]:
                 # This must be durable before upload, including on retry.
                 st = self._write_status(request, st, "queued", "QUEUED")
@@ -1340,9 +1480,10 @@ class Owner:
                     self._network_failure(error)
                 self._uncertain(request, st)
             elif (seconds is not None or isinstance(error, Disconnected)
-                  or request.get("operation") == "refresh" and not isinstance(error, client._Error)):
+                  or request.get("operation") in ("refresh", "reload_history")
+                  and not isinstance(error, client._Error)):
                 self._network_failure(error)
-                if request.get("operation") == "refresh":
+                if request.get("operation") in ("refresh", "reload_history"):
                     if seconds is not None:
                         self._degraded("network", subtype="FLOOD_WAIT")
                     else:

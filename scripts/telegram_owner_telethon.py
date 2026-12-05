@@ -295,12 +295,12 @@ class Telegram:
             for topic in result.topics
         )
 
-    async def history(self, peer, *, after_id, limit, topic_id=None):
+    async def history(self, peer, *, after_id, limit, topic_id=None, download_media=True):
         # Export filtering and topic-root ids cannot determine raw page progress.
         topic_args = {"reply_to": topic_id} if topic_id is not None else {}
         return await self._read(peer, min_id=after_id, reverse=True, limit=limit,
                                 history_page=limit is not None, wait_time=0,
-                                download_media=topic_id is None, **topic_args)
+                                download_media=download_media and topic_id is None, **topic_args)
 
     async def recent(self, peer, *, limit, topic_id=None):
         topic_args = {"reply_to": topic_id} if topic_id is not None else {}
