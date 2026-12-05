@@ -4,7 +4,10 @@ import unittest
 import uuid
 
 from test_telegram_owner_history_reload import Rec, msg
-from test_telegram_session_owner_fakes import Base, FakeClock, FakeStore, read_status, run, write_package
+from test_telegram_session_owner_fakes import (
+    Base, FakeClock, FakeStore, NOW, read_status, refresh_request, run, write_package,
+)
+from test_telegram_session_owner_mirror import ev
 
 
 class Interrupted(BaseException):
@@ -56,6 +59,34 @@ class HistorySafety(Base):
         run(owner.step())
         self.assertEqual(read_status(self.root, request)['code'], 'HISTORY_RELOADED')
         self.assertEqual(self.ids(), [5, 10, 20, 21])
+        self.assertEqual(self.ids('result.prev.json'), [5, 10])
+
+    def test_refresh_after_reload_keeps_pending_messages_visible(self):
+        self.seed('result.json', [10])
+        self.tg.history_data[1001] = [msg(10)]
+        self.tg.recent_data[1001] = [msg(10)]
+        owner = self.start()
+        original = refresh_request(now=self.clock.utc())
+        write_package(self.root, original)
+        run(owner.step())
+        self.assertEqual(read_status(self.root, original['request_id'])['code'], 'REFRESHED')
+
+        self.tg.event_batches = [[ev('new', msg(20), rev=(NOW + 1, 1))]]
+        run(owner.step())
+        self.assertEqual(self.ids(), [10, 20])
+        self.tg.history_data[1001] = [msg(5), msg(10), msg(20)]
+        reload_request = self.submit()
+        run(owner.step())
+        self.assertEqual(read_status(self.root, reload_request)['code'], 'HISTORY_RELOADED')
+        self.assertEqual(self.ids('result.prev.json'), [5, 10])
+
+        self.tg.history_data[1001].append(msg(30))
+        self.tg.recent_data[1001] = list(self.tg.history_data[1001])
+        ordinary = refresh_request(now=self.clock.utc())
+        write_package(self.root, ordinary)
+        run(owner.step())
+        self.assertEqual(read_status(self.root, ordinary['request_id'])['code'], 'REFRESHED')
+        self.assertEqual(self.ids(), [5, 10, 20, 30])
         self.assertEqual(self.ids('result.prev.json'), [5, 10])
 
     def test_committed_reload_recovers_receipt_without_reading_pages_again(self):

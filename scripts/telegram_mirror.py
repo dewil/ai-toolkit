@@ -663,18 +663,24 @@ class Mirror:
             prev = deepcopy(state["boundary"])
         self._validate(prev)
         before = {m["id"]: m for m in prev["messages"]}
+        boundary = state["boundary"]
         if before_cursor == 0:
             before.update(existing)
+            boundary = state["boundary"] = deepcopy(data)
         else:
+            # Keep uncheckpointed live messages visible at the next ordinary refresh.
+            # Only the restored older records belong to both baselines.
+            seen = {m["id"]: m for m in boundary["messages"]}
             for mid, row in restored.items():
                 before.setdefault(mid, row)
+                seen.setdefault(mid, row)
+            boundary["messages"] = sorted(seen.values(), key=lambda row: row["id"])
         prev["messages"] = sorted(before.values(), key=lambda row: row["id"])
-        state["boundary"] = deepcopy(data)
         state["checkpoint_id"] = str(uuid.uuid4())
         cursor = self.cursor(data, state)
         state.pop("catchup", None)
         meta = self._retention(data, state, now)
-        meta["boundary_cursor"] = cursor
+        meta["boundary_cursor"] = max(meta["boundary_cursor"], last_message_id(boundary))
         result = {"destination_id": self.destination["destination_id"],
                   "cursor": cursor, "checkpoint_id": state["checkpoint_id"],
                   "updated_at": now, "message_count": len(fetched)}
