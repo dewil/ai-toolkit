@@ -410,6 +410,8 @@ class Mirror:
                      "boundary": deepcopy(data), "checkpoint_id": None}
         elif state["peer"] != self.identity:
             raise ValueError("MIRROR_INVALID")
+        if not isinstance(state.get("loaded_at", {}), dict):
+            raise ValueError("MIRROR_INVALID_RETENTION")
         if self.topic_id is not None:
             self._validate(state["boundary"])
         return data, state
@@ -460,10 +462,10 @@ class Mirror:
             raise ValueError("MIRROR_INVALID_RETENTION")
         return max(last_message_id(data), stored)
 
-    def _expire_snapshot(self, snapshot, now, legacy_since):
+    def _expire_snapshot(self, snapshot, now, legacy_since, loaded_at):
         expired = set()
         for row in snapshot["messages"]:
-            loaded = row.get("loaded_at", legacy_since)
+            loaded = loaded_at.get(str(row["id"]), legacy_since)
             if not _timestamp(loaded) or loaded > now + 300:
                 logging.getLogger(__name__).warning("OWNER_RETENTION_INVALID_TIMESTAMP")
             elif loaded <= now - HISTORY_TTL:
@@ -489,20 +491,25 @@ class Mirror:
                 self.commit(data, state)
                 return True
             copies = {}
+            loaded_at = state.get("loaded_at", {})
             for name in _HISTORY_COPIES:
                 snapshot = self._read(self.directory / name)
                 if snapshot is None:
                     continue
                 self._validate(snapshot)
-                if self._expire_snapshot(snapshot, now, meta["legacy_since"]):
+                # Only the checkpoint baseline shares the live load dates.
+                dates = loaded_at if name == "result.prev.json" else {}
+                if self._expire_snapshot(snapshot, now, meta["legacy_since"], dates):
                     copies[name] = snapshot
             self._validate(state["boundary"])
-            self._expire_snapshot(state["boundary"], now, meta["legacy_since"])
-            expired = self._expire_snapshot(data, now, meta["legacy_since"])
+            self._expire_snapshot(state["boundary"], now, meta["legacy_since"], loaded_at)
+            expired = self._expire_snapshot(data, now, meta["legacy_since"], loaded_at)
             if expired:
                 meta["pruned_through"] = max(meta["pruned_through"], max(expired))
                 for message_id in expired:
-                    state["revisions"]["messages"].pop(str(message_id), None)
+                    key = str(message_id)
+                    loaded_at.pop(key, None)
+                    state["revisions"]["messages"].pop(key, None)
             if now - meta["checked_at"] >= 86400 or expired or copies:
                 meta["checked_at"] = now
             if expired or copies or state != before:
@@ -534,7 +541,7 @@ class Mirror:
                     old = {"id": mid, "type": "message", "text": "",
                            "date": "", "date_unixtime": str(int(rev[0]))}
                     records[mid] = old
-                    self._stamp_message(old, state)
+                    self._stamp_message(mid, state)
                 old["deleted"] = True
             elif kind == "topic":
                 if old is None and not {"id", "title", "date", "date_unixtime", "icon_color"} <= record.keys():
@@ -542,24 +549,24 @@ class Mirror:
                 records[mid] = {**(old or {}), **deepcopy(record)}
             elif old is None:
                 records[mid] = deepcopy(record)
-                self._stamp_message(records[mid], state)
+                self._stamp_message(mid, state)
             else:
                 # Keep snapshot's edit_history/media policy. Explicit event
                 # revisions order multiple changes inside the same second.
                 merge_edits([old], {mid: record}, {mid}, revision_ordered=kind == "edit")
                 for key, value in record.items():
-                    if key not in EDIT_TEXT_KEYS + EDIT_MEDIA_KEYS + ("edit_history", "loaded_at"):
+                    if key not in EDIT_TEXT_KEYS + EDIT_MEDIA_KEYS + ("edit_history",):
                         old[key] = deepcopy(value)
             versions[str(mid)] = list(rev)
         data[name] = sorted(records.values(), key=lambda r: r["id"])
         return False
 
-    def _stamp_message(self, record, state):
-        record.pop("loaded_at", None)
+    def _stamp_message(self, message_id, state):
         if self.retention_time is not None:
             now = self.retention_time()
             checked = state.get("retention", {}).get("checked_at", 0)
-            record["loaded_at"] = now if _timestamp(now) and now >= checked else None
+            state.setdefault("loaded_at", {})[str(message_id)] = (
+                now if _timestamp(now) and now >= checked else None)
 
     def merge_history(self, data, state, history, recent, cursor):
         needs_catchup = False
@@ -643,10 +650,12 @@ class Mirror:
             elif rev >= old_rev:
                 merge_edits([old], {mid: row}, {mid}, revision_ordered=True)
                 for key, value in row.items():
-                    if key not in EDIT_TEXT_KEYS + EDIT_MEDIA_KEYS + ("edit_history", "loaded_at"):
+                    if key not in EDIT_TEXT_KEYS + EDIT_MEDIA_KEYS + ("edit_history",):
                         old[key] = deepcopy(value)
                 versions[str(mid)] = rev
-            old["loaded_at"] = now
+        if fetched:
+            # Current and previous snapshots use the same verified load dates.
+            state.setdefault("loaded_at", {}).update({str(mid): now for mid in fetched})
         data["messages"] = sorted(existing.values(), key=lambda row: row["id"])
         self._validate(data)
         prev = self._read(self.directory / "result.prev.json")
@@ -659,10 +668,6 @@ class Mirror:
         else:
             for mid, row in restored.items():
                 before.setdefault(mid, row)
-        # Renew the lifetime of baseline entries for fetched messages too.
-        # Otherwise their earlier expiry would make restored text look new.
-        for mid in fetched & before.keys():
-            before[mid]["loaded_at"] = now
         prev["messages"] = sorted(before.values(), key=lambda row: row["id"])
         state["boundary"] = deepcopy(data)
         state["checkpoint_id"] = str(uuid.uuid4())

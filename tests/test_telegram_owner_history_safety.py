@@ -91,11 +91,12 @@ class HistorySafety(Base):
     def test_retention_uses_a_record_timestamp_and_preserves_a_malformed_future_one(self):
         self.seed('result.json', [10, 20, 30])
         now = self.clock.utc()
-        result = self.mirror / 'result.json'
-        data = json.loads(result.read_bytes())
-        data['messages'][0]['loaded_at'] = now - 90 * 86400
-        data['messages'][1]['loaded_at'] = 10 ** 400
-        result.write_text(json.dumps(data))
+        owner = self.start()
+        run(owner.close())
+        state = self.mirror / '.telegram-owner-state.json'
+        data = json.loads(state.read_bytes())
+        data['loaded_at'] = {'10': now - 90 * 86400, '20': 10 ** 400}
+        state.write_text(json.dumps(data))
         owner = self.start()
         self.assertEqual(self.ids(), [20, 30])
         self.assertEqual(owner._mirrors[0].cursor(*owner._mirrors[0].load()), 30)
