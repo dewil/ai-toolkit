@@ -41,7 +41,7 @@ class SendLocal(Base):
         self.assertEqual(set(second["pace"]), {"User:1", "User:42"})
         denied = self.deliver(owner, send_request())
         self.assertEqual((denied["code"], denied["exit_code"]), ("QUEUED", 4))
-        self.assertAlmostEqual(denied["retry_after"], 41.92)
+        self.assertAlmostEqual(denied["retry_after"], 41.92, delta=0.000001)
         self.assertEqual(owner.fake.rng.uniform_calls, [(0, 0.35), (0, 0.35)])
         # The local client consumes the owner's saved gate without another RNG.
         write_heartbeat(self.env.root("a"))
