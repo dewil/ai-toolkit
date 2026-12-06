@@ -137,8 +137,12 @@ def envelope(args, operation, account):
     rid = getattr(args, "request_id", None) or str(uuid.uuid4())
     if not client._uuid(rid):
         raise client._Error("INVALID_REQUEST")
+    immediate = (operation == "refresh" or operation == "send"
+                 and getattr(args, "schedule", None) is None
+                 and not getattr(args, "remind", False))
+    ttl = client.RECOVERY_ENVELOPE if immediate else 7 * 86400
     return {"schema_version": 1, "request_id": rid, "created_at": now,
-            "expires_at": now + 7 * 86400, "operation": operation, "account": account}
+            "expires_at": now + ttl, "operation": operation, "account": account}
 
 
 def _repeat(root, request, store):
@@ -165,7 +169,9 @@ def execute(route, request, args, *, dry=False):
                                   clock=Clock(), store=route.store)
         return client.dry_run(root, request, installation_config=None,
                               clock=Clock(), store=route.store)
-    return client.submit(root, request, clock=Clock(), timeout=args.timeout, store=route.store)
+    extra = {} if route.registry is None else {"installation_config": route.installation(root)}
+    return client.submit(root, request, clock=Clock(), timeout=args.timeout,
+                         store=route.store, **extra)
 
 
 def send(route, args, *, account, peer, topic=None, username=None):

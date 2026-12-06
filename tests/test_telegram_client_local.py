@@ -175,7 +175,9 @@ class ClientLocal(Base):
                     reply = self.client.submit(self.root, send_request(), clock=clock,
                                                timeout=timeout, store=self.store)
                     self.assertGreaterEqual(time.monotonic() - started, 2)
-                    self.assertEqual((reply["code"], reply["exit_code"]), ("WAIT_TIMEOUT", 4))
+                    # No package was published, so this is not a result wait.
+                    self.assertEqual((reply["state"], reply["code"], reply["exit_code"]),
+                                     ("rejected", "QUEUE_BUSY", 4))
                     self.assertGreaterEqual(sum(clock.sleeps) + 1e-9, timeout)
                     self.assertTrue(all(0 < delay <= 0.1 for delay in clock.sleeps))
                     for name in ("tmp", "outbox", "status"):

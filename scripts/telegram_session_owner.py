@@ -907,8 +907,16 @@ class Owner:
         if state != self._state or self._heartbeat_at is None or now - self._heartbeat_at >= 5:
             data = {"schema_version": 1, "instance": self._instance,
                     "pid": os.getpid(), "state": state}
-            self.store.atomic_write(self.root / "heartbeat.json",
-                                    json.dumps(data).encode("utf-8"))
+            payload = json.dumps(data).encode("utf-8")
+            if state == "stopping" and self._state != "stopping":
+                import telegram_owner_client as client
+
+                # Serialize with client publication; failure to lock is observable.
+                with client._quota_lock(self.store, self.root, self.clock,
+                                        self.clock.monotonic() + 2):
+                    self.store.atomic_write(self.root / "heartbeat.json", payload)
+            else:
+                self.store.atomic_write(self.root / "heartbeat.json", payload)
             self._set_state(state)
             self._heartbeat_at = now
 
@@ -1460,6 +1468,9 @@ class Owner:
             self._reserve_pace(request, peer, st)
             st = self._write_status(request, st, "sending", "SENDING")
             self._save_pace()
+            if self.clock.utc() >= request["expires_at"]:
+                # The deadline may pass while the local marker and pace are written.
+                raise client._Error("REQUEST_EXPIRED")
             possible_send = True
             sent_at = self.clock.utc()
             ack = await self._rpc("send", outgoing, peer, uploads)
