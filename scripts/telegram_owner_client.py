@@ -26,6 +26,8 @@ SPOOL_LIMIT = 512 * 1024 * 1024
 PACKAGE_LIMIT = 100
 STATUS_LIMIT = 10000
 WEEK = 7 * 86400
+RECOVERY_HEARTBEAT_MAX_AGE = 180
+RECOVERY_ENVELOPE = 300
 
 
 class _Error(Exception):
@@ -154,21 +156,27 @@ def _read_bytes(store, path, limit):
     return data
 
 
-def _ready(store, root, clock):
+def _heartbeat_state(store, root, clock):
     try:
         path = root / "heartbeat.json"
         info = _private(store, path, "file")
         hb = _read_json(store, path)
-        return (isinstance(hb, dict)
+        if not (isinstance(hb, dict)
                 and set(hb) == {"schema_version", "instance", "pid", "state"}
                 and type(hb["schema_version"]) is int and hb["schema_version"] == 1
-                and _uuid(hb["instance"]) and type(hb["pid"]) is int and hb["pid"] > 0
-                and hb["state"] == "ready" and 0 <= clock.utc() - info["mtime"] <= 15)
+                and _uuid(hb["instance"]) and type(hb["pid"]) is int and hb["pid"] > 0):
+            return None
+        age = clock.utc() - info["mtime"]
+        if hb["state"] == "ready" and 0 <= age <= 15:
+            return "ready"
+        if hb["state"] == "degraded" and 0 <= age <= RECOVERY_HEARTBEAT_MAX_AGE:
+            return "degraded"
+        return None
     except (OSError, ValueError, TypeError, KeyError, _Error):
-        return False
+        return None
 
 
-def _schedule(request, clock):
+def _schedule(request, clock, *, check_time=True):
     schedule, options = request["schedule"], request["options"]
     if (set(schedule) != {"at", "timezone", "exact_minute", "remind"}
             or type(schedule["exact_minute"]) is not bool or type(schedule["remind"]) is not bool):
@@ -203,7 +211,7 @@ def _schedule(request, clock):
                 raise ValueError
         else:
             raise ValueError
-        if not 120 <= dt.timestamp() - clock.utc() <= 366 * 86400:
+        if check_time and not 120 <= dt.timestamp() - clock.utc() <= 366 * 86400:
             raise ValueError
     except (ValueError, OverflowError, OSError, KeyError):
         raise _Error("INVALID_REQUEST") from None
@@ -212,7 +220,18 @@ def _schedule(request, clock):
     return math.floor(dt.timestamp())
 
 
-def _validate(request, clock, *, allow_expired_history=False):
+def _immediate_send(request):
+    schedule = request.get("schedule")
+    return (request.get("operation") == "send" and isinstance(schedule, dict)
+            and schedule.get("at") is None and schedule.get("remind") is False)
+
+
+def _expired(request, clock):
+    expiry = request.get("expires_at")
+    return _number(expiry) and clock.utc() >= expiry
+
+
+def _validate(request, clock, *, allow_expired_history=False, check_time=True):
     if not isinstance(request, dict) or not _uuid(request.get("request_id")):
         raise _Error("INVALID_REQUEST")
     try:
@@ -220,11 +239,13 @@ def _validate(request, clock, *, allow_expired_history=False):
                 or not _account(request["account"])):
             raise _Error("INVALID_REQUEST")
         created, expires = request["created_at"], request["expires_at"]
-        if (not _number(created) or not _number(expires) or created > clock.utc() + 5
-                or not created < expires <= created + WEEK):
+        if (not _number(created) or check_time and created > clock.utc() + 5
+                or (not (_number(expires) and created < expires <= created + WEEK)
+                    and not (expires is None and _immediate_send(request)))):
             raise _Error("INVALID_REQUEST")
         operation = request["operation"]
-        if clock.utc() >= expires and not (allow_expired_history and operation in ("reload_history", "read_folder")):
+        if (check_time and _expired(request, clock)
+                and not (allow_expired_history and operation in ("reload_history", "read_folder"))):
             raise _Error("REQUEST_EXPIRED")
         if operation == "read_folder":
             cursors = request["cursors"]
@@ -285,7 +306,7 @@ def _validate(request, clock, *, allow_expired_history=False):
                     or len(files) >= 2 and (request["schedule"]["at"] is not None
                                             or request["schedule"]["remind"] or options["voice"] or options["html"])):
                 raise _Error("INVALID_REQUEST")
-            _schedule(request, clock)
+            _schedule(request, clock, check_time=check_time)
         else:
             raise _Error("INVALID_REQUEST")
         data = _json(request)
@@ -309,6 +330,31 @@ def _status(store, root, rid):
     return value
 
 
+def _published(store, root, rid, clock):
+    """Return a structurally valid, private published package for rid, else None."""
+    path = root / "outbox" / rid / "request.json"
+    try:
+        if _inspect(store, path) is None:
+            return None
+        _private(store, path.parent, "dir")
+        _private(store, path, "file")
+        package = _read_json(store, path)
+        if not isinstance(package, dict) or package.get("request_id") != rid:
+            return None
+        # Status does not reapply admission-time limits to an accepted package.
+        _validate(package, clock, check_time=False)
+    except (OSError, ValueError, _Error):
+        return None
+    return package
+
+
+def _queued(request, st=None):
+    reply = dict(st) if st is not None else _reply(request, "QUEUED", 4, state="queued")
+    reply.update(code="QUEUED", exit_code=4, state="queued",
+                 next_step="Запросите status с прежним request_id")
+    return reply
+
+
 def status(owner_root: Path, request_id: str, *, clock) -> dict:
     request = {"request_id": request_id}
     try:
@@ -316,7 +362,13 @@ def status(owner_root: Path, request_id: str, *, clock) -> dict:
             raise _Error("INVALID_REQUEST")
         root, store = _path(owner_root), Store()
         _infrastructure(store, root)
-        return _status(store, root, request_id) or _reply(request, "NOT_FOUND", state="absent")
+        found = _status(store, root, request_id)
+        if found is None:
+            package = _published(store, root, request_id, clock)
+            found = _status(store, root, request_id)
+            if found is None and package is not None:
+                return _queued(package)
+        return found or _reply(request, "NOT_FOUND", state="absent")
     except _Error as error:
         return _reply(request, error.code, error.exit_code)
     except (OSError, ValueError, TypeError):
@@ -346,6 +398,8 @@ def _wait(store, root, request, digest, clock, deadline):
                 raise _Error("REQUEST_ID_CONFLICT")
             if st.get("state") not in ("queued", "sending"):
                 return st
+            if st.get("state") == "queued" and st.get("pace_wait") is not None:
+                return _queued(request, st)
         remaining = deadline - clock.monotonic()
         if remaining <= 0:
             reply = dict(st) if st is not None else _reply(request, "WAIT_TIMEOUT", 4, state="queued")
@@ -353,6 +407,16 @@ def _wait(store, root, request, digest, clock, deadline):
                          next_step="Запросите status с прежним request_id")
             return reply
         clock.sleep_sync(min(0.1, remaining))
+
+
+def _accepted(store, root, request, digest, clock, deadline, degraded):
+    if degraded:
+        st = _status(store, root, request["request_id"])
+        if st is not None and st.get("request_hash") != digest:
+            raise _Error("REQUEST_ID_CONFLICT")
+        if st is None or st.get("state") == "queued":
+            return _queued(request, st)
+    return _wait(store, root, request, digest, clock, deadline)
 
 
 def _quota_lock(store, root, clock, deadline):
@@ -364,7 +428,7 @@ def _quota_lock(store, root, clock, deadline):
         except BlockingIOError:
             remaining = max(real_deadline - time.monotonic(), deadline - clock.monotonic())
             if remaining <= 0:
-                raise _Error("WAIT_TIMEOUT", 4) from None
+                raise _Error("QUEUE_BUSY", 4) from None
             delay = min(0.1, remaining)
             started = time.monotonic()
             clock.sleep_sync(delay)
@@ -470,8 +534,64 @@ def _ensure_directory(store, path):
     _private(store, path, "dir")
 
 
+def _safe_registry_file(store, path):
+    info = store.inspect(path)
+    if (info["kind"] != "file" or info["uid"] not in (0, os.getuid())
+            or info["mode"] & 0o022 or not info["acl_safe"]):
+        raise _Error("UNSAFE_PATH")
+    for parent in path.parents:
+        if not _safe_parent(store.inspect(parent)):
+            raise _Error("UNSAFE_PATH")
+
+
+def _recovery_allowed(request, clock):
+    """Admit plain reads and immediate sends while the owner recovers."""
+    try:
+        created, expires, now = request["created_at"], request["expires_at"], clock.utc()
+        if not _number(created) or created > now:
+            return False
+        if _immediate_send(request):
+            return expires is None or _number(expires) and created <= now < expires <= created + WEEK
+        return (request["operation"] == "refresh" and _number(expires)
+                and now < expires <= created + RECOVERY_ENVELOPE)
+    except (KeyError, TypeError, AttributeError):
+        return False
+
+
+def _recovery_registry(store, root, account, config):
+    """Registered owner root for degraded intake; auth/session contents are never read."""
+    try:
+        if config is not None:
+            _safe_registry_file(store, _path(config))
+            registry = _registry(store, config)
+        else:
+            installation = root / "installation.json"
+            _private(store, installation, "file")
+            registry = _registry(store, installation)
+        entry = registry["accounts"].get(account)
+        if entry is None:
+            raise _Error("OWNER_UNAVAILABLE", 7)
+        configured = Path(entry["owner_root"])
+        a, b = store.inspect(root), store.inspect(configured)
+        if a["realpath"] != b["realpath"] or (a["dev"], a["ino"]) != (b["dev"], b["ino"]):
+            raise _Error("OWNER_UNAVAILABLE", 7)
+        return registry
+    except (OSError, ValueError, KeyError, TypeError, _Error):
+        raise _Error("OWNER_UNAVAILABLE", 7) from None
+
+
+def _admit(store, root, request, clock, config):
+    """Return (degraded, registry); the registry is loaded only for degraded intake."""
+    state = _heartbeat_state(store, root, clock)
+    if state == "ready":
+        return False, None
+    if state != "degraded" or not _recovery_allowed(request, clock):
+        raise _Error("OWNER_UNAVAILABLE", 7)
+    return True, _recovery_registry(store, root, request["account"], config)
+
+
 def submit(owner_root: Path, request: dict, *, clock, timeout: float = 30,
-           store: Store | None = None) -> dict:
+           store: Store | None = None, installation_config: Path | None = None) -> dict:
     store = Store() if store is None else store
     package = writer = None
     published = False
@@ -498,19 +618,21 @@ def submit(owner_root: Path, request: dict, *, clock, timeout: float = 30,
             raise _Error("INVALID_REQUEST") from None
         exists, st = _existing(store, root, request, digest)
         if exists:
-            return _wait(store, root, request, digest, clock, deadline)
+            degraded = _heartbeat_state(store, root, clock) == "degraded"
+            return _accepted(store, root, request, digest, clock, deadline, degraded)
         data, files = _validate(request, clock)
-        if not _ready(store, root, clock):
-            return _reply(request, "OWNER_UNAVAILABLE", 7, state="unavailable")
-        sources = _sources(store, files)
+        degraded, registry = _admit(store, root, request, clock, installation_config)
+        sources = (_local_deny(request, registry, store) if registry is not None and files
+                   else _sources(store, files))
         # Hold the shared quota lock throughout reservation/copy/publication.
         # This also serializes rollback with every other accepting process.
         with _quota_lock(store, root, clock, quota_deadline):
             exists, st = _existing(store, root, request, digest)
             if not exists:
                 _validate(request, clock)
-                if not _ready(store, root, clock):
-                    return _reply(request, "OWNER_UNAVAILABLE", 7, state="unavailable")
+                degraded, registry = _admit(store, root, request, clock, installation_config)
+                if registry is not None and files:
+                    sources = _local_deny(request, registry, store)
                 size = _quota(store, root, request, data, files)
                 package = root / "tmp" / f"{request['request_id']}.{uuid.uuid4()}"
                 try:
@@ -530,6 +652,10 @@ def submit(owner_root: Path, request: dict, *, clock, timeout: float = 30,
                             raise _Error("ATTACHMENT_DENIED")
                     outbox = root / "outbox"
                     _ensure_directory(store, outbox)
+                    _validate(request, clock)
+                    degraded, registry = _admit(store, root, request, clock, installation_config)
+                    if registry is not None and files:
+                        _local_deny(request, registry, store)
                     store.publish(package, outbox / request["request_id"])
                     published = True
                 except OSError as error:
@@ -545,10 +671,10 @@ def submit(owner_root: Path, request: dict, *, clock, timeout: float = 30,
                     finally:
                         if writer is not None:
                             writer.__exit__(None, None, None)
-        return _wait(store, root, request, digest, clock, deadline)
+        return _accepted(store, root, request, digest, clock, deadline, degraded)
     except _Error as error:
         return _reply(request, error.code, error.exit_code,
-                      state="queued" if error.code == "WAIT_TIMEOUT" else "rejected")
+                      state="unavailable" if error.code == "OWNER_UNAVAILABLE" else "rejected")
     except (OSError, ValueError, TypeError, KeyError):
         return _reply(request, "INVALID_CONFIG")
 
@@ -735,7 +861,7 @@ def check_local_pace(request: dict, last_status: dict | None, *, clock) -> dict:
                 schedule, options = request.get("schedule", {}), request.get("options", {})
                 if (request.get("operation") == "send" and not options.get("no_pace_check")
                         and not schedule.get("remind") and schedule.get("at") is None and clock.utc() < at):
-                    reply = _reply(request, "PACE_TOO_EARLY", 2, result=result)
+                    reply = _reply(request, "LOCAL_CHECK_OK", 0, result=result)
                     reply["retry_after"] = at - clock.utc()
                     return reply
         return _reply(request, "LOCAL_CHECK_OK", 0, result=result)
@@ -764,10 +890,14 @@ def dry_run(owner_root: Path, request: dict, *, installation_config: Path | None
         except (FileNotFoundError, PermissionError):
             return _reply(request, "OWNER_UNAVAILABLE", 7, state="unavailable", result=report)
         _infrastructure(store, root)
-        if not _ready(store, root, clock):
+        state = _heartbeat_state(store, root, clock)
+        if state is None or state == "degraded" and not _recovery_allowed(request, clock):
             return _reply(request, "OWNER_UNAVAILABLE", 7, state="unavailable", result=report)
-        registry = (_registry(store, installation_config) if installation_config is not None
-                    else _own_registry(root, request["account"], store))
+        if state == "degraded":
+            registry = _recovery_registry(store, root, request.get("account"), installation_config)
+        else:
+            registry = (_registry(store, installation_config) if installation_config is not None
+                        else _own_registry(root, request["account"], store))
         if request["account"] not in registry["accounts"]:
             raise _Error("ACCOUNT_NOT_MANAGED")
         configured = Path(registry["accounts"][request["account"]]["owner_root"])
@@ -789,10 +919,15 @@ def dry_run(owner_root: Path, request: dict, *, installation_config: Path | None
                 raise _Error("ATTACHMENT_DENIED")
         last = read_last_account_status(root, request["account"], store=store)
         reply = check_local_pace(request, last, clock=clock)
-        if installation_config is None:
+        if installation_config is None and state != "degraded":
             reply["result"]["message"] += "; denylist соседних экземпляров не проверен"
+        if state == "degraded" and isinstance(reply.get("result"), dict):
+            reply["result"]["owner_state"] = "degraded"
+            if "message" in reply["result"]:
+                reply["result"]["message"] += "; владелец восстанавливается, прием подтверждается только после публикации"
         return reply
     except _Error as error:
-        return _reply(request, error.code, error.exit_code, result=report)
+        return _reply(request, error.code, error.exit_code, result=report,
+                      state="unavailable" if error.code == "OWNER_UNAVAILABLE" else "rejected")
     except (OSError, ValueError, KeyError, TypeError):
         return _reply(request, "INVALID_CONFIG", result=report)

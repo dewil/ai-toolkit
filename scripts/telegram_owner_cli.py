@@ -137,16 +137,24 @@ def envelope(args, operation, account):
     rid = getattr(args, "request_id", None) or str(uuid.uuid4())
     if not client._uuid(rid):
         raise client._Error("INVALID_REQUEST")
+    immediate = (operation == "refresh" or operation == "send"
+                 and getattr(args, "schedule", None) is None
+                 and not getattr(args, "remind", False))
+    if operation == "send" and immediate:
+        expiry = getattr(args, "expires_at", None)
+    else:
+        expiry = now + (client.RECOVERY_ENVELOPE if operation == "refresh" else client.WEEK)
     return {"schema_version": 1, "request_id": rid, "created_at": now,
-            "expires_at": now + 7 * 86400, "operation": operation, "account": account}
+            "expires_at": expiry, "operation": operation, "account": account}
 
 
-def _repeat(root, request, store):
+def _repeat(root, request, store, *, explicit_expiry=False):
     """Reuse timestamps of an explicitly repeated id, while checking all inputs."""
     path = root / "outbox" / request["request_id"] / "request.json"
     previous = client._read_json(store, path)
-    for key in ("created_at", "expires_at"):
-        request[key] = previous[key]
+    request["created_at"] = previous["created_at"]
+    if not explicit_expiry:
+        request["expires_at"] = previous["expires_at"]
     return request
 
 
@@ -155,7 +163,8 @@ def execute(route, request, args, *, dry=False):
     if getattr(args, "request_id", None):
         path = root / "outbox" / request["request_id"] / "request.json"
         if client._inspect(route.store, path) is not None:
-            _repeat(root, request, route.store)
+            _repeat(root, request, route.store,
+                    explicit_expiry=getattr(args, "expires_at", None) is not None)
     # stdout stays a single JSON object; the id is available before any wait.
     print(request["request_id"], file=sys.stderr, flush=True)
     if dry:
@@ -165,7 +174,9 @@ def execute(route, request, args, *, dry=False):
                                   clock=Clock(), store=route.store)
         return client.dry_run(root, request, installation_config=None,
                               clock=Clock(), store=route.store)
-    return client.submit(root, request, clock=Clock(), timeout=args.timeout, store=route.store)
+    extra = {} if route.registry is None else {"installation_config": route.installation(root)}
+    return client.submit(root, request, clock=Clock(), timeout=args.timeout,
+                         store=route.store, **extra)
 
 
 def send(route, args, *, account, peer, topic=None, username=None):
@@ -195,7 +206,7 @@ def send(route, args, *, account, peer, topic=None, username=None):
                                  "exact_minute": args.exact_minute, "remind": bool(getattr(args, "remind", False))})
         if not text and not files or username is not None and not username.lstrip("@").strip():
             raise client._Error("INVALID_REQUEST")
-        client._validate(request, Clock())
+        client._validate(request, Clock(), check_time=not bool(getattr(args, "request_id", None)))
         # Denylist and sizes precede reading bytes. Owner checks again at accept.
         root = route.account_root(account)
         registry_path = route.installation(root)

@@ -199,6 +199,24 @@ class CliLocal(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(json.loads(out)["code"], "REQUEST_ID_CONFLICT")
 
+    def test_explicit_expiry_is_bound_to_original_rid(self):
+        owner = self.owner()
+        self.ctx.project(owner_root=str(owner.root))
+        rid = str(uuid.uuid4())
+        expiry = int(time.time()) + 600
+        args = ["--request-id", rid, "--json"]
+        code, out, err, _ = fixture.run_cli("send-one", self.ctx, [*args, "--expires-at", str(expiry)])
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(owner.seen[0]["expires_at"], expiry)
+        code, out, err, _ = fixture.run_cli("send-one", self.ctx, args)
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(len(owner.seen), 1)
+        code, out, _, _ = fixture.run_cli("send-one", self.ctx, [*args, "--expires-at", str(expiry + 1)])
+        self.assertEqual((code, json.loads(out)["code"]), (2, "REQUEST_ID_CONFLICT"))
+        for special in (["--remind"], ["--schedule", "2027-01-01T10:01:00Z"]):
+            code, out, _, _ = fixture.run_cli("send-one", self.ctx, ["--json", "--expires-at", str(expiry), *special])
+            self.assertEqual((code, json.loads(out)["code"]), (2, "INVALID_REQUEST"))
+
     def test_5d_fallback_is_readonly_and_explicit(self):
         owner = self.owner()
         self.ctx.project(owner_root=str(owner.root))

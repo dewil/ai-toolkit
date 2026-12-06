@@ -155,7 +155,7 @@ class ClientLocal(Base):
         previous = self.put_status(send_request(), pace={"User:123": {"aliases": ["me", 123],
                                                                    "next_allowed_at": NOW + 40}})
         reply = self.dry(request)
-        self.assertEqual((reply["code"], reply["exit_code"], reply["retry_after"]), ("PACE_TOO_EARLY", 2, 40))
+        self.assertEqual((reply["code"], reply["exit_code"], reply["retry_after"]), ("LOCAL_CHECK_OK", 0, 40))
         self.assertEqual(reply["result"]["request_id"], previous["request_id"])
         self.clock.advance(40)
         write_heartbeat(self.root, now=self.clock.utc())
@@ -175,7 +175,9 @@ class ClientLocal(Base):
                     reply = self.client.submit(self.root, send_request(), clock=clock,
                                                timeout=timeout, store=self.store)
                     self.assertGreaterEqual(time.monotonic() - started, 2)
-                    self.assertEqual((reply["code"], reply["exit_code"]), ("WAIT_TIMEOUT", 4))
+                    # No package was published, so this is not a result wait.
+                    self.assertEqual((reply["state"], reply["code"], reply["exit_code"]),
+                                     ("rejected", "QUEUE_BUSY", 4))
                     self.assertGreaterEqual(sum(clock.sleeps) + 1e-9, timeout)
                     self.assertTrue(all(0 < delay <= 0.1 for delay in clock.sleeps))
                     for name in ("tmp", "outbox", "status"):

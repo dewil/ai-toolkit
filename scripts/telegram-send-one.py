@@ -339,11 +339,15 @@ def main() -> int:
     parser.add_argument("--exact-minute", action="store_true", dest="exact_minute",
                         help="разрешить ровную минуту (:00/:15/:30/:45, независимо от секунд) в "
                              "--schedule (см. тот же флаг в telegram-send.py)")
+    parser.add_argument("--expires-at", type=int, metavar="UNIX_SECONDS",
+                        help="срок начала обычной отправки через шлюз")
     tgs.owner_cli.arguments(parser)
     args = parser.parse_args()
     try:
         cfg = tgs.owner_cli.project(tgs.PROJECT_CONFIG_PATH)
         route = tgs.owner_cli.Route(args, cfg, tgs.PROJECT_ROOT)
+        if args.expires_at is not None and (not route.enabled or args.schedule is not None or args.remind):
+            return tgs.owner_cli.error(args, "INVALID_REQUEST")
         if route.enabled:
             peer = SAVED if args.chat_id.strip().lower() == SAVED else int(args.chat_id)
             return tgs.owner_cli.send(route, args, account=args.account, peer=peer,
