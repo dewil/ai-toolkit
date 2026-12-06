@@ -37,6 +37,7 @@ RPC_TIMEOUTS = {
                 "history": 240, "recent": 60, "events": 60,
                 "upload": 120, "send": 60, "scheduled": 30, "download_attachment": 120}
 WATCHDOG_TIMEOUT = 300
+STOP_QUOTA_WAIT = 20  # Leave room in the 30-second systemd stop budget.
 HISTORY_PAGE_SIZE = 100
 MIN_FAILURE_UPTIME = 60  # With RestartSec=15: at most 4 starts per 300s.
 SWEEP_INTERVAL = 30
@@ -913,7 +914,7 @@ class Owner:
 
                 # Serialize with client publication; failure to lock is observable.
                 with client._quota_lock(self.store, self.root, self.clock,
-                                        self.clock.monotonic() + 2):
+                                        self.clock.monotonic() + STOP_QUOTA_WAIT):
                     self.store.atomic_write(self.root / "heartbeat.json", payload)
             else:
                 self.store.atomic_write(self.root / "heartbeat.json", payload)
@@ -1120,7 +1121,7 @@ class Owner:
         self.store.atomic_write(self.root / "pace.json", data)
 
     def _write_status(self, request, previous, state, code, exit_code=0, *, result=None,
-                      retry_after=None, retry_after_utc=None):
+                      retry_after=None, retry_after_utc=None, pace_wait=None):
         import telegram_owner_client as client
 
         now = self.clock.utc()
@@ -1140,6 +1141,8 @@ class Owner:
             st["next_step"] = "Зарегистрируйте account/chat_id/путь в destinations owner"
         if retry_after_utc is not None:
             st["retry_after_utc"] = retry_after_utc
+        if pace_wait is not None:
+            st["pace_wait"] = pace_wait
         for key in ("pace_reservation",):
             if key in previous:
                 st[key] = deepcopy(previous[key])
@@ -1222,7 +1225,13 @@ class Owner:
                         self._local_failure()
         return progress
 
-    def _next_package(self):
+    def _publication_order(self, package):
+        # request.json is written under quota.lock and is immutable after publication.
+        info = self._optional_inspect(package / "request.json")
+        stamp = 0 if info is None else info.get("mtime_ns", int(info["mtime"] * 10**9))
+        return stamp, package.name
+
+    def _next_package(self, *, allow_rpc):
         import telegram_owner_client as client
 
         directory = self.root / "outbox"
@@ -1239,21 +1248,31 @@ class Owner:
         # filesystem mtimes. A young (or future) stamp is not yet a cache key.
         young = time.time() - info["mtime"] < OUTBOX_SETTLE_SECONDS
         if stamp != self._outbox_stamp or young:
-            paths = sorted(p for p in self.store.list(directory)
-                           if p.parent == directory and client._uuid(p.name))
+            paths = [p for p in self.store.list(directory)
+                     if p.parent == directory and client._uuid(p.name)]
             self._terminal_ids.intersection_update(p.name for p in paths)
-            self._outbox_paths = paths
+            self._outbox_paths = sorted((p for p in paths if p.name not in self._terminal_ids),
+                                        key=self._publication_order)
             # Recheck once more even if the next step runs after the settling
             # window: a young snapshot cannot establish a durable cache key.
             self._outbox_stamp = None if young else stamp
         paths = [p for p in self._outbox_paths if p.name not in self._terminal_ids]
-        paths = ([p for p in paths if p.name > self._queue_cursor]
-                 + [p for p in paths if p.name <= self._queue_cursor])
+        if not allow_rpc:
+            paths = ([p for p in paths if p.name > self._queue_cursor]
+                     + [p for p in paths if p.name <= self._queue_cursor])
+        deferred = {}
+        now = self.clock.utc()
         for path in paths:
             st = client._status(self.store, self.root, path.name)
+            if st is not None and st.get("state") == "queued":
+                delay = st.get("pace_wait")
+                if (isinstance(delay, dict) and isinstance(delay.get("peer"), str)
+                        and client._number(delay.get("until")) and now < delay["until"]):
+                    deferred.setdefault(delay["peer"], delay["until"])
+                    continue
             if st is None or st.get("state") in ("queued", "sending"):
                 self._queue_cursor = path.name
-                return path, st
+                return path, st, deferred
             # Only the owner writes statuses. Protocol clients never revive a
             # terminal UUID; a new send is published as a new outbox entry.
             if st.get("state") in TERMINAL_STATES:
@@ -1372,10 +1391,10 @@ class Owner:
     async def _step_send(self, *, allow_rpc=True):
         import telegram_owner_client as client
 
-        selected = self._next_package()
+        selected = self._next_package(allow_rpc=allow_rpc)
         if selected is None:
             return False
-        package, previous = selected
+        package, previous, deferred = selected
         request = {"request_id": package.name, "operation": "send", "account": self.account}
         st = previous or {"request_id": package.name, "request_hash": None, "accepted_at": self.clock.utc(),
                          "result": {"message_ids": [], "scheduled_ids": [],
@@ -1397,13 +1416,15 @@ class Owner:
                 client._private(self.store, package, "dir")
                 client._private(self.store, package / "request.json", "file")
                 registry = self._installation()
-                request = client._read_json(self.store, package / "request.json")
-                digest = hashlib.sha256(client._json(request)).hexdigest()
+                loaded = client._read_json(self.store, package / "request.json")
+                digest = hashlib.sha256(client._json(loaded)).hexdigest()
                 if previous and previous["request_hash"] != digest:
-                    return False
+                    request["operation"] = previous.get("operation", "send")
+                    raise client._Error("REQUEST_ID_CONFLICT")
                 st["request_hash"] = digest
-                if not isinstance(request, dict):
+                if not isinstance(loaded, dict):
                     raise client._Error("INVALID_REQUEST")
+                request = loaded
                 if request.get("request_id") != package.name:
                     raise client._Error("INVALID_REQUEST")
                 if request.get("account") != self.account:
@@ -1412,7 +1433,7 @@ class Owner:
                     # Wait for the registered mirror to resolve before assuming no commit.
                     return False
                 if not allow_rpc and request.get("operation") not in ("reload_history", "read_folder"):
-                    if client._number(request.get("expires_at")) and self.clock.utc() >= request["expires_at"]:
+                    if client._expired(request, self.clock):
                         raise client._Error("REQUEST_EXPIRED")
                     return False
                 _, files = client._validate(request, self.clock, allow_expired_history=True)
@@ -1449,16 +1470,29 @@ class Owner:
             if expected is not None and expected.lstrip("@").casefold() != (peer.get("username") or "").lstrip("@").casefold():
                 raise client._Error("USERNAME_MISMATCH")
             key = f"{peer['kind']}:{peer['id']}"
+            now = self.clock.utc()
+            wait = 0
             if not request["options"]["no_pace_check"] and not request["schedule"]["remind"]:
                 wait = self._pace_wait(key, at)
-                if wait > 0:
+            if at is None and not request["options"]["no_pace_check"]:
+                wait = max(wait, deferred.get(key, now) - now)
+            if wait > 0:
+                if at is None:
+                    wake = now + wait
+                    expires = request["expires_at"]
+                    if expires is not None:
+                        wake = min(wake, expires)
+                    retry_at = datetime.fromtimestamp(wake, timezone.utc).isoformat().replace("+00:00", "Z")
+                    self._write_status(request, st, "queued", "QUEUED", 4, retry_after=wake - now,
+                                       retry_after_utc=retry_at, pace_wait={"peer": key, "until": wake})
+                else:
                     self._write_status(request, st, "rejected", "PACE_TOO_EARLY", 3, retry_after=wait)
-                    return True
+                return True
             # Copies are stored as files/<index>: pass the original name so the
             # recipient sees it instead of "(no name)" (01.12.2026).
             uploads = [await self._rpc("upload", path, spec["name"])
                        for path, spec in zip(copies, request["files"])]
-            if self.clock.utc() >= request["expires_at"]:
+            if client._expired(request, self.clock):
                 raise client._Error("REQUEST_EXPIRED")
             if at is not None and not 120 <= at - self.clock.utc() <= 366 * 86400:
                 raise client._Error("INVALID_REQUEST")
@@ -1468,7 +1502,7 @@ class Owner:
             self._reserve_pace(request, peer, st)
             st = self._write_status(request, st, "sending", "SENDING")
             self._save_pace()
-            if self.clock.utc() >= request["expires_at"]:
+            if client._expired(request, self.clock):
                 # The deadline may pass while the local marker and pace are written.
                 raise client._Error("REQUEST_EXPIRED")
             possible_send = True

@@ -1377,11 +1377,15 @@ def main() -> int:
                              "(rules/outbound-timing.md, \"Ровная минута\"). Обход - "
                              "только когда минуту назвал сам пользователь явно "
                              "('ровно в 9:00', 'к началу созвона')")
+    parser.add_argument("--expires-at", type=int, metavar="UNIX_SECONDS",
+                        help="срок начала обычной отправки через шлюз")
     owner_cli.arguments(parser)
     args = parser.parse_args()
     try:
         cfg = owner_cli.project(PROJECT_CONFIG_PATH)
         route = owner_cli.Route(args, cfg, PROJECT_ROOT)
+        if args.expires_at is not None and (not route.enabled or args.schedule is not None or args.remind):
+            return owner_cli.error(args, "INVALID_REQUEST")
         if route.enabled:
             entry = chat_entry(cfg["chats"][args.to])
             return owner_cli.send(route, args, account=entry["account"], peer=entry["id"],

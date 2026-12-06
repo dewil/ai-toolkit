@@ -155,7 +155,7 @@ class ClientLocal(Base):
         previous = self.put_status(send_request(), pace={"User:123": {"aliases": ["me", 123],
                                                                    "next_allowed_at": NOW + 40}})
         reply = self.dry(request)
-        self.assertEqual((reply["code"], reply["exit_code"], reply["retry_after"]), ("PACE_TOO_EARLY", 2, 40))
+        self.assertEqual((reply["code"], reply["exit_code"], reply["retry_after"]), ("LOCAL_CHECK_OK", 0, 40))
         self.assertEqual(reply["result"]["request_id"], previous["request_id"])
         self.clock.advance(40)
         write_heartbeat(self.root, now=self.clock.utc())

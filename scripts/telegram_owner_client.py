@@ -220,6 +220,17 @@ def _schedule(request, clock, *, check_time=True):
     return math.floor(dt.timestamp())
 
 
+def _immediate_send(request):
+    schedule = request.get("schedule")
+    return (request.get("operation") == "send" and isinstance(schedule, dict)
+            and schedule.get("at") is None and schedule.get("remind") is False)
+
+
+def _expired(request, clock):
+    expiry = request.get("expires_at")
+    return _number(expiry) and clock.utc() >= expiry
+
+
 def _validate(request, clock, *, allow_expired_history=False, check_time=True):
     if not isinstance(request, dict) or not _uuid(request.get("request_id")):
         raise _Error("INVALID_REQUEST")
@@ -228,12 +239,12 @@ def _validate(request, clock, *, allow_expired_history=False, check_time=True):
                 or not _account(request["account"])):
             raise _Error("INVALID_REQUEST")
         created, expires = request["created_at"], request["expires_at"]
-        if (not _number(created) or not _number(expires)
-                or not created < expires <= created + WEEK
-                or check_time and created > clock.utc() + 5):
+        if (not _number(created) or check_time and created > clock.utc() + 5
+                or (not (_number(expires) and created < expires <= created + WEEK)
+                    and not (expires is None and _immediate_send(request)))):
             raise _Error("INVALID_REQUEST")
         operation = request["operation"]
-        if (check_time and clock.utc() >= expires
+        if (check_time and _expired(request, clock)
                 and not (allow_expired_history and operation in ("reload_history", "read_folder"))):
             raise _Error("REQUEST_EXPIRED")
         if operation == "read_folder":
@@ -387,6 +398,8 @@ def _wait(store, root, request, digest, clock, deadline):
                 raise _Error("REQUEST_ID_CONFLICT")
             if st.get("state") not in ("queued", "sending"):
                 return st
+            if st.get("state") == "queued" and st.get("pace_wait") is not None:
+                return _queued(request, st)
         remaining = deadline - clock.monotonic()
         if remaining <= 0:
             reply = dict(st) if st is not None else _reply(request, "WAIT_TIMEOUT", 4, state="queued")
@@ -397,7 +410,6 @@ def _wait(store, root, request, digest, clock, deadline):
 
 
 def _accepted(store, root, request, digest, clock, deadline, degraded):
-    """Answer for an accepted id: immediate QUEUED only while the owner recovers."""
     if degraded:
         st = _status(store, root, request["request_id"])
         if st is not None and st.get("request_hash") != digest:
@@ -533,17 +545,15 @@ def _safe_registry_file(store, path):
 
 
 def _recovery_allowed(request, clock):
-    """Only plain reads and immediate sends with a short envelope, inside their TTL."""
+    """Admit plain reads and immediate sends while the owner recovers."""
     try:
         created, expires, now = request["created_at"], request["expires_at"], clock.utc()
-        if not (_number(created) and _number(expires) and created <= now < expires
-                and expires - created <= RECOVERY_ENVELOPE):
+        if not _number(created) or created > now:
             return False
-        if request["operation"] == "refresh":
-            return True
-        schedule = request.get("schedule")
-        return (request["operation"] == "send" and isinstance(schedule, dict)
-                and schedule.get("at") is None and schedule.get("remind") is False)
+        if _immediate_send(request):
+            return expires is None or _number(expires) and created <= now < expires <= created + WEEK
+        return (request["operation"] == "refresh" and _number(expires)
+                and now < expires <= created + RECOVERY_ENVELOPE)
     except (KeyError, TypeError, AttributeError):
         return False
 
@@ -851,7 +861,7 @@ def check_local_pace(request: dict, last_status: dict | None, *, clock) -> dict:
                 schedule, options = request.get("schedule", {}), request.get("options", {})
                 if (request.get("operation") == "send" and not options.get("no_pace_check")
                         and not schedule.get("remind") and schedule.get("at") is None and clock.utc() < at):
-                    reply = _reply(request, "PACE_TOO_EARLY", 2, result=result)
+                    reply = _reply(request, "LOCAL_CHECK_OK", 0, result=result)
                     reply["retry_after"] = at - clock.utc()
                     return reply
         return _reply(request, "LOCAL_CHECK_OK", 0, result=result)

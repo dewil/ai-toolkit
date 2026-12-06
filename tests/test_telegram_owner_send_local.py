@@ -40,7 +40,7 @@ class SendLocal(Base):
         second = self.deliver(owner, send_request(peer=42))
         self.assertEqual(set(second["pace"]), {"User:1", "User:42"})
         denied = self.deliver(owner, send_request())
-        self.assertEqual((denied["code"], denied["exit_code"]), ("PACE_TOO_EARLY", 3))
+        self.assertEqual((denied["code"], denied["exit_code"]), ("QUEUED", 4))
         self.assertAlmostEqual(denied["retry_after"], 41.92)
         self.assertEqual(owner.fake.rng.uniform_calls, [(0, 0.35), (0, 0.35)])
         # The local client consumes the owner's saved gate without another RNG.
@@ -48,7 +48,8 @@ class SendLocal(Base):
         reply = import_client().dry_run(self.env.root("a"), send_request(),
                                         installation_config=self.env.registry_path,
                                         clock=owner.fake.clock, store=owner.fake.store)
-        self.assertEqual(reply["code"], "PACE_TOO_EARLY")
+        self.assertEqual(reply["code"], "LOCAL_CHECK_OK")
+        self.assertAlmostEqual(reply["retry_after"], 41.92, delta=0.000001)
 
     def test_round_minute_includes_nonzero_seconds(self):
         owner = self.owner()

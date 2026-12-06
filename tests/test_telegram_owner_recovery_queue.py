@@ -107,13 +107,15 @@ class RecoveryControlTests(RecoveryBase):
             self._assert_refused(root, rid, resp)
 
     def test_control_degraded_rejects_bad_envelopes(self):
-        """Длинный (7 суток, 301 с), будущий и истекший конверты в degraded
-        не принимаются и ничего не пишут."""
+        """Будущий и истекший конверты в degraded не пишутся в outbox."""
         root = self._setup_account(age=5.0)
-        cases = {
-            '7 суток': lambda r: self._fx('send_request')(rid=r),
-            'ttl 301': lambda r: self._short(r, ttl=SHORT_TTL + 1),
-        }
+        for ttl in (SHORT_TTL + 1, 7 * 86400):
+            with self.subTest(valid_explicit_ttl=ttl):
+                rid = str(uuid.uuid4())
+                reply = self._submit(root, self._short(rid, ttl=ttl))
+                self.assertEqual(reply['code'], 'QUEUED')
+                self.assertTrue(self._pkg(root, rid).is_file())
+        cases = {}
 
         def future(r):
             req = self._short(r)

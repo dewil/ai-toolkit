@@ -271,11 +271,11 @@ class AccountIsolation(OwnerCase):
 
 
 class Pace(OwnerCase):
-    def test_second_send_same_peer_pace_too_early_with_retry_after(self):  # F14/F15
+    def test_second_send_same_peer_queued_with_retry_after(self):  # F14/F15
         o = self.make(rng=FakeRNG(uniform=0.0))
         self.deliver_ok(o)
         r2, st = self.deliver_ok(o, text="второе")
-        self.assertEqual((st["state"], st["code"], st["exit_code"]), ("rejected", "PACE_TOO_EARLY", 3))
+        self.assertEqual((st["state"], st["code"], st["exit_code"]), ("queued", "QUEUED", 4))
         # gap = max(40, min(40 + chars/250*60, 180)) * (1 - uniform(0, 0.35)); "Проверка" = 8 знаков, uniform = 0
         self.assertAlmostEqual(st["retry_after"], 40 + 8 / 250 * 60, delta=0.5)
         self.assertEqual(len(o.fake.tg.sends()), 1)
@@ -286,11 +286,11 @@ class Pace(OwnerCase):
         o = self.make(rng=FakeRNG(uniform=0.35))
         self.deliver_ok(o, text="")
         o.fake.clock.advance(39)
-        _, st = self.deliver_ok(o, text="x")
-        self.assertEqual(st["code"], "PACE_TOO_EARLY")
+        req, st = self.deliver_ok(o, text="x")
+        self.assertEqual(st["code"], "QUEUED")
         o.fake.clock.advance(2)
-        _, st = self.deliver_ok(o, text="y")
-        self.assertEqual(st["code"], "SENT")
+        run(o.step())
+        self.assertEqual(read_status(self.env.root("a"), req["request_id"])["code"], "SENT")
 
     def test_gap_600_chars_cap_180_and_rng_once(self):  # F15
         rng = FakeRNG(uniform=0.0)
@@ -298,11 +298,11 @@ class Pace(OwnerCase):
         self.deliver_ok(o, text="а" * 600)
         self.assertEqual(rng.uniform_calls, [(0, 0.35)])
         o.fake.clock.advance(179)
-        _, st = self.deliver_ok(o, text="x")
-        self.assertEqual(st["code"], "PACE_TOO_EARLY")
+        req, st = self.deliver_ok(o, text="x")
+        self.assertEqual(st["code"], "QUEUED")
         o.fake.clock.advance(2)
-        _, st = self.deliver_ok(o, text="y")
-        self.assertEqual(st["code"], "SENT")
+        run(o.step())
+        self.assertEqual(read_status(self.env.root("a"), req["request_id"])["code"], "SENT")
 
     def test_gap_600_chars_with_max_jitter_is_117(self):  # F15
         o = self.make(rng=FakeRNG(uniform=0.35))
@@ -320,7 +320,7 @@ class Pace(OwnerCase):
         self.addCleanup(lambda: run(o2.close()))
         req = send_request("a", text="после рестарта")
         st = self.deliver(o2, req)
-        self.assertEqual(st["code"], "PACE_TOO_EARLY")
+        self.assertEqual(st["code"], "QUEUED")
 
     def test_bypass_option_skips_gate(self):  # F15
         o = self.make()
@@ -348,7 +348,7 @@ class Pace(OwnerCase):
         self.assertEqual(self.deliver(o, send_request("a", peer="me"))["code"], "SENT")
         for alias in (7, "owner_me"):
             st = self.deliver(o, send_request("a", peer=alias))
-            self.assertEqual(st["code"], "PACE_TOO_EARLY", alias)
+            self.assertEqual(st["code"], "QUEUED", alias)
 
     def test_unknown_outcome_reserves_pace(self):  # F15
         tg = FakeTelegram("a")
@@ -357,7 +357,7 @@ class Pace(OwnerCase):
         st = self.deliver(o, send_request("a"))
         self.assertEqual((st["state"], st["code"], st["exit_code"]), ("unknown", "SEND_UNCERTAIN", 4))
         st2 = self.deliver(o, send_request("a", text="ещё"))
-        self.assertEqual(st2["code"], "PACE_TOO_EARLY")
+        self.assertEqual(st2["code"], "QUEUED")
         self.assertEqual(len(tg.sends()), 1)
 
 
