@@ -186,6 +186,14 @@ class SyntheticChannel(SimpleNamespace):
     pass
 
 
+class SyntheticInputChannel(SimpleNamespace):
+    pass
+
+
+class SyntheticForbiddenChannel(SimpleNamespace):
+    pass
+
+
 class FolderAdapter(Base):
     def test_adapter_resolves_order_and_reads_only_until_since(self):
         self.env.make_owner()
@@ -202,17 +210,15 @@ class FolderAdapter(Base):
                     10:SyntheticChannel(id=10,title='Other',username=None,broadcast=True),
                 }
 
-            async def get_dialogs(self, **kw):
-                return []
-
             async def __call__(self, request):
                 return SimpleNamespace(filters=[
-                    SimpleNamespace(title='digest folder',include_peers=[10]),
-                    SimpleNamespace(title=SimpleNamespace(text=TITLE),include_peers=[9,8,7]),
+                    SimpleNamespace(title='digest folder',include_peers=[SyntheticInputChannel(channel_id=10)]),
+                    SimpleNamespace(title=SimpleNamespace(text=TITLE),include_peers=[
+                        SyntheticInputChannel(channel_id=i) for i in (9,8,7)]),
                 ])
 
-            async def get_entity(self, peer):
-                return self.channels[peer]
+            async def get_entity(self, peers):
+                return [self.channels[peer.channel_id] for peer in peers]
 
             async def iter_messages(self, entity, **kw):
                 self.args.append((entity.id,kw))
@@ -223,7 +229,9 @@ class FolderAdapter(Base):
         port=Telegram.__new__(Telegram)
         port.client=Native()
         port.functions=SimpleNamespace(messages=SimpleNamespace(GetDialogFiltersRequest=object))
-        port.types=SimpleNamespace(Channel=SyntheticChannel)
+        port.types=SimpleNamespace(Channel=SyntheticChannel, ChannelForbidden=SyntheticForbiddenChannel,
+                                   InputPeerChannel=SyntheticInputChannel,
+                                   InputPeerChannelFromMessage=SyntheticInputChannel)
         port.errors=SimpleNamespace(FloodWaitError=SyntheticFlood)
         port._entities={}
         port._dialogs={}
