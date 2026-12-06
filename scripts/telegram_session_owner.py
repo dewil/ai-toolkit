@@ -32,7 +32,8 @@ from telegram_mirror import Mirror
 # Public adapter budgets include conversion/media work. Connect includes dialog
 # pagination and its bounded FloodWait sleeps; transport/auth have a shorter
 # deadline inside Telethon. RPC completions also reset the progress watchdog.
-RPC_TIMEOUTS = {"connect": 240, "disconnect": 15, "resolve": 30, "resolve_topic": 30,
+RPC_TIMEOUTS = {
+    "folder_channels": 60, "folder_messages": 60,"connect": 240, "disconnect": 15, "resolve": 30, "resolve_topic": 30,
                 "history": 240, "recent": 60, "events": 60,
                 "upload": 120, "send": 60, "scheduled": 30, "download_attachment": 120}
 WATCHDOG_TIMEOUT = 300
@@ -459,6 +460,12 @@ class Owner:
         for path in self.store.list(self.root):
             info = self.store.inspect(path)
             self._safe(path, "dir" if info["kind"] == "dir" else "file")
+        self.folders = config.get("folders", {})
+        if (not isinstance(self.folders, dict) or len(self.folders) > 32
+                or any(not isinstance(key, str) or re.fullmatch(r"[a-z0-9_-]{1,32}", key) is None
+                       or not isinstance(title, str) or not title.strip() or len(title) > 128
+                       for key, title in self.folders.items())):
+            raise _StartError("INVALID_CONFIG")
         destinations = config.get("destinations")
         if not isinstance(destinations, list) or any(not isinstance(d, dict) for d in destinations):
             raise _StartError("INVALID_CONFIG")
@@ -1132,11 +1139,14 @@ class Owner:
         if len(data) > client.JSON_LIMIT:
             raise client._Error("QUEUE_FULL")
         with self.store.lock(self.root / "quota.lock"):
-            if request.get("operation") == "reload_history" and state in TERMINAL_STATES:
-                stage = self.root / "outbox" / st["request_id"] / "history-reload"
-                if self._optional_inspect(stage) is not None:
-                    client._private(self.store, stage, "dir")
-                    self.store.remove(stage)
+            stages = {"reload_history": ("history-reload",),
+                      "read_folder": ("folder-stage", ".folder-final")}
+            if state in TERMINAL_STATES:
+                for name in stages.get(request.get("operation"), ()):
+                    stage = self.root / "outbox" / st["request_id"] / name
+                    if self._optional_inspect(stage) is not None:
+                        client._private(self.store, stage, "dir")
+                        self.store.remove(stage)
             self.store.atomic_write(self.root / "status" / f"{st['request_id']}.json", data)
             if state in TERMINAL_STATES:
                 self._terminal_ids.add(st["request_id"])
@@ -1393,7 +1403,7 @@ class Owner:
                 if not allow_rpc and request.get("operation") == "reload_history" and not self._mirrors:
                     # Wait for the registered mirror to resolve before assuming no commit.
                     return False
-                if not allow_rpc and request.get("operation") != "reload_history":
+                if not allow_rpc and request.get("operation") not in ("reload_history", "read_folder"):
                     if client._number(request.get("expires_at")) and self.clock.utc() >= request["expires_at"]:
                         raise client._Error("REQUEST_EXPIRED")
                     return False
@@ -1416,6 +1426,10 @@ class Owner:
             if request["operation"] == "reload_history":
                 st["result"] = {}
                 return await self._reload_history(package, request, st, allow_rpc=allow_rpc)
+            if request["operation"] == "read_folder":
+                from telegram_owner_folders import read_folder
+                st["result"] = {}
+                return await read_folder(self, package, request, st, allow_rpc=allow_rpc)
             if request["schedule"]["remind"]:
                 # This must be durable before upload, including on retry.
                 st = self._write_status(request, st, "queued", "QUEUED")
@@ -1480,10 +1494,10 @@ class Owner:
                     self._network_failure(error)
                 self._uncertain(request, st)
             elif (seconds is not None or isinstance(error, Disconnected)
-                  or request.get("operation") in ("refresh", "reload_history")
+                  or request.get("operation") in ("refresh", "reload_history", "read_folder")
                   and not isinstance(error, client._Error)):
                 self._network_failure(error)
-                if request.get("operation") in ("refresh", "reload_history"):
+                if request.get("operation") in ("refresh", "reload_history", "read_folder"):
                     if seconds is not None:
                         self._degraded("network", subtype="FLOOD_WAIT")
                     else:

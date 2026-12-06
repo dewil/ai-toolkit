@@ -306,6 +306,41 @@ class Telegram:
         topic_args = {"reply_to": topic_id} if topic_id is not None else {}
         return await self._read(peer, limit=limit, wait_time=0, download_media=False, **topic_args)
 
+    async def folder_channels(self, title):
+        await self._call(self.client.get_dialogs(limit=None))
+        response = await self._call(self.client(self.functions.messages.GetDialogFiltersRequest()))
+        for folder in getattr(response, "filters", response):
+            value = getattr(folder, "title", None)
+            if value is None or getattr(value, "text", value) != title:
+                continue
+            channels = []
+            for handle in folder.include_peers:
+                entity = await self._call(self.client.get_entity(handle))
+                if isinstance(entity, self.types.Channel) and getattr(entity, "broadcast", False):
+                    peer = self._peer(entity)
+                    channels.append({"id": peer["id"], "username": peer["username"], "title": entity.title})
+            return channels
+        return None
+
+    async def folder_messages(self, peer, *, cursor, since, limit):
+        entity = self._entities.get(("Channel", peer)) or self._dialogs.get(peer)
+        if not isinstance(entity, self.types.Channel) or not getattr(entity, "broadcast", False):
+            raise ValueError("FOLDER_CHANNEL_UNAVAILABLE")
+        args = {"min_id": cursor} if cursor else {}
+        records = []
+        try:
+            async for msg in self.client.iter_messages(entity, limit=limit, **args):
+                stamp = int(msg.date.timestamp())
+                records.append({"id": msg.id, "published_at": stamp, "text": msg.text or "",
+                                "views": msg.views})
+                if not cursor and stamp < since:
+                    break
+        except self.errors.FloodWaitError as error:
+            raise FloodWait(error.seconds) from None
+        except (ConnectionError, TimeoutError):
+            raise Disconnected() from None
+        return records
+
     def _update_peer(self, value):
         if value is None:
             return None
