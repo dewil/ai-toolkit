@@ -317,8 +317,10 @@ class Telegram:
             if not handles:
                 return []
             entities = await self._call(self.client.get_entity(handles))
+            if not isinstance(entities, list) or len(entities) != len(handles):
+                raise ValueError("FOLDER_CHANNEL_SCOPE_MISMATCH")
             channels = []
-            for handle, entity in zip(handles, entities, strict=True):
+            for handle, entity in zip(handles, entities):
                 if (not isinstance(entity, (self.types.Channel, self.types.ChannelForbidden))
                         or entity.id != handle.channel_id):
                     raise ValueError("FOLDER_CHANNEL_SCOPE_MISMATCH")

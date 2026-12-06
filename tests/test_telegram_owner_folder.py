@@ -243,6 +243,30 @@ class FolderAdapter(Base):
         self.assertEqual(port.client.read,[10,9,8])
         self.assertEqual(port.client.args,[(7,{'limit':60})])
 
+    def test_batch_forbidden_keeps_registered_scope(self):
+        from test_telegram_owner_folder_batch import Channel, ChannelForbidden, FakeClient, InputPeerChannel
+        from test_telegram_owner_folder_batch import folder, run as read_folder
+
+        peers = [InputPeerChannel(9), InputPeerChannel(7)]
+        allowed = Channel(7, True, 'Allowed', 'allowed')
+        valid = FakeClient([folder(TITLE, peers)], reply=lambda _: [ChannelForbidden(id=9), allowed])
+        self.assertEqual([x['id'] for x in read_folder(valid, TITLE)], [7])
+        foreign = FakeClient([folder(TITLE, peers)], reply=lambda _: [ChannelForbidden(id=99), allowed])
+        with self.assertRaisesRegex(ValueError, 'FOLDER_CHANNEL_SCOPE_MISMATCH'):
+            read_folder(foreign, TITLE)
+
+    def test_bad_batch_response_uses_scope_error(self):
+        from test_telegram_owner_folder_batch import Channel, FakeClient, InputPeerChannel
+        from test_telegram_owner_folder_batch import folder, run as read_folder
+
+        peer = InputPeerChannel(9)
+        result = Channel(9, True, 'Allowed', 'allowed')
+        for label, reply in [('none', None), ('single', result), ('short', []), ('extra', [result, result])]:
+            with self.subTest(label=label):
+                client = FakeClient([folder(TITLE,[peer])], reply=lambda _, value=reply: value)
+                with self.assertRaisesRegex(ValueError, 'FOLDER_CHANNEL_SCOPE_MISMATCH'):
+                    read_folder(client, TITLE)
+
 
 if __name__ == '__main__':
     unittest.main()
