@@ -307,15 +307,23 @@ class Telegram:
         return await self._read(peer, limit=limit, wait_time=0, download_media=False, **topic_args)
 
     async def folder_channels(self, title):
-        await self._call(self.client.get_dialogs(limit=None))
         response = await self._call(self.client(self.functions.messages.GetDialogFiltersRequest()))
         for folder in getattr(response, "filters", response):
             value = getattr(folder, "title", None)
             if value is None or getattr(value, "text", value) != title:
                 continue
+            channel_types = (self.types.InputPeerChannel, self.types.InputPeerChannelFromMessage)
+            handles = [peer for peer in folder.include_peers if isinstance(peer, channel_types)]
+            if not handles:
+                return []
+            entities = await self._call(self.client.get_entity(handles))
+            if not isinstance(entities, list) or len(entities) != len(handles):
+                raise ValueError("FOLDER_CHANNEL_SCOPE_MISMATCH")
             channels = []
-            for handle in folder.include_peers:
-                entity = await self._call(self.client.get_entity(handle))
+            for handle, entity in zip(handles, entities):
+                if (not isinstance(entity, (self.types.Channel, self.types.ChannelForbidden))
+                        or entity.id != handle.channel_id):
+                    raise ValueError("FOLDER_CHANNEL_SCOPE_MISMATCH")
                 if isinstance(entity, self.types.Channel) and getattr(entity, "broadcast", False):
                     peer = self._peer(entity)
                     channels.append({"id": peer["id"], "username": peer["username"], "title": entity.title})

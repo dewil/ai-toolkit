@@ -186,6 +186,14 @@ class SyntheticChannel(SimpleNamespace):
     pass
 
 
+class SyntheticInputChannel(SimpleNamespace):
+    pass
+
+
+class SyntheticForbiddenChannel(SimpleNamespace):
+    pass
+
+
 class FolderAdapter(Base):
     def test_adapter_resolves_order_and_reads_only_until_since(self):
         self.env.make_owner()
@@ -202,17 +210,15 @@ class FolderAdapter(Base):
                     10:SyntheticChannel(id=10,title='Other',username=None,broadcast=True),
                 }
 
-            async def get_dialogs(self, **kw):
-                return []
-
             async def __call__(self, request):
                 return SimpleNamespace(filters=[
-                    SimpleNamespace(title='digest folder',include_peers=[10]),
-                    SimpleNamespace(title=SimpleNamespace(text=TITLE),include_peers=[9,8,7]),
+                    SimpleNamespace(title='digest folder',include_peers=[SyntheticInputChannel(channel_id=10)]),
+                    SimpleNamespace(title=SimpleNamespace(text=TITLE),include_peers=[
+                        SyntheticInputChannel(channel_id=i) for i in (9,8,7)]),
                 ])
 
-            async def get_entity(self, peer):
-                return self.channels[peer]
+            async def get_entity(self, peers):
+                return [self.channels[peer.channel_id] for peer in peers]
 
             async def iter_messages(self, entity, **kw):
                 self.args.append((entity.id,kw))
@@ -223,7 +229,9 @@ class FolderAdapter(Base):
         port=Telegram.__new__(Telegram)
         port.client=Native()
         port.functions=SimpleNamespace(messages=SimpleNamespace(GetDialogFiltersRequest=object))
-        port.types=SimpleNamespace(Channel=SyntheticChannel)
+        port.types=SimpleNamespace(Channel=SyntheticChannel, ChannelForbidden=SyntheticForbiddenChannel,
+                                   InputPeerChannel=SyntheticInputChannel,
+                                   InputPeerChannelFromMessage=SyntheticInputChannel)
         port.errors=SimpleNamespace(FloodWaitError=SyntheticFlood)
         port._entities={}
         port._dialogs={}
@@ -234,6 +242,30 @@ class FolderAdapter(Base):
         self.assertEqual([x['id'] for x in body],[10,9,8])
         self.assertEqual(port.client.read,[10,9,8])
         self.assertEqual(port.client.args,[(7,{'limit':60})])
+
+    def test_batch_forbidden_keeps_registered_scope(self):
+        from test_telegram_owner_folder_batch import Channel, ChannelForbidden, FakeClient, InputPeerChannel
+        from test_telegram_owner_folder_batch import folder, run as read_folder
+
+        peers = [InputPeerChannel(9), InputPeerChannel(7)]
+        allowed = Channel(7, True, 'Allowed', 'allowed')
+        valid = FakeClient([folder(TITLE, peers)], reply=lambda _: [ChannelForbidden(id=9), allowed])
+        self.assertEqual([x['id'] for x in read_folder(valid, TITLE)], [7])
+        foreign = FakeClient([folder(TITLE, peers)], reply=lambda _: [ChannelForbidden(id=99), allowed])
+        with self.assertRaisesRegex(ValueError, 'FOLDER_CHANNEL_SCOPE_MISMATCH'):
+            read_folder(foreign, TITLE)
+
+    def test_bad_batch_response_uses_scope_error(self):
+        from test_telegram_owner_folder_batch import Channel, FakeClient, InputPeerChannel
+        from test_telegram_owner_folder_batch import folder, run as read_folder
+
+        peer = InputPeerChannel(9)
+        result = Channel(9, True, 'Allowed', 'allowed')
+        for label, reply in [('none', None), ('single', result), ('short', []), ('extra', [result, result])]:
+            with self.subTest(label=label):
+                client = FakeClient([folder(TITLE,[peer])], reply=lambda _, value=reply: value)
+                with self.assertRaisesRegex(ValueError, 'FOLDER_CHANNEL_SCOPE_MISMATCH'):
+                    read_folder(client, TITLE)
 
 
 if __name__ == '__main__':
