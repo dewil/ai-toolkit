@@ -158,8 +158,9 @@ def main() -> int:
     args = parser.parse_args()
     try:
         cfg = tgs.owner_cli.project(tgs.PROJECT_CONFIG_PATH)
-        route = tgs.owner_cli.Route(args, cfg, tgs.PROJECT_ROOT)
-        if (args.download_message is not None or args.reload_history) and not route.enabled:
+        requires_owner = args.download_message is not None or args.reload_history
+        route = tgs.owner_cli.Route(args, cfg, tgs.PROJECT_ROOT, allow_direct=not requires_owner)
+        if requires_owner and not route.enabled:
             return tgs.owner_cli.error(args, "OWNER_REQUIRED")
         if route.enabled:
             try:

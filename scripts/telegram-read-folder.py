@@ -16,7 +16,7 @@ def main():
     cli.arguments(parser)
     args = parser.parse_args()
     try:
-        route = cli.Route(args, {}, Path.cwd())
+        route = cli.Route(args, {}, Path.cwd(), allow_direct=False)
         if not route.enabled:
             return cli.error(args, 'OWNER_REQUIRED')
         cursors = {}

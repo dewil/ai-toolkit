@@ -12,6 +12,19 @@ import uuid
 import telegram_owner_client as client
 from telegram_session_owner import Store
 
+DIRECT_DISABLED = "DIRECT_DISABLED"
+DIRECT_HINT = (
+    "Прямой запуск отключён. Укажите --owner-config или --owner-root. "
+    "Чтение: .AI/skills/telegram-snapshot/SKILL.md. "
+    "Отправка: .AI/skills/telegram-send/SKILL.md, сначала dry-run. "
+    "Нет маршрута: попросите dwl его подключить."
+)
+GATEWAY_EPILOG = (
+    "Шлюз Telegram: без --owner-config или --owner-root прямой запуск может быть отключён (DIRECT_DISABLED, код 2). "
+    "Чтение: .AI/skills/telegram-snapshot/SKILL.md. Отправка: .AI/skills/telegram-send/SKILL.md, сначала dry-run. "
+    "Нет маршрута: попросите dwl его подключить."
+)
+
 
 class Clock:
     utc = staticmethod(time.time)
@@ -30,6 +43,8 @@ def arguments(parser, *, request_id=True):
     if request_id:
         parser.add_argument("--request-id", help="UUIDv4 заявки; повтор требует того же конверта")
     parser.add_argument("--timeout", type=float, default=30, help="срок ожидания ответа owner")
+    if GATEWAY_EPILOG not in (parser.epilog or ""):
+        parser.epilog = f"{parser.epilog}\n\n{GATEWAY_EPILOG}" if parser.epilog else GATEWAY_EPILOG
 
 
 def project(path):
@@ -44,8 +59,19 @@ def project(path):
         return {}
 
 
+def _direct_disabled():
+    """Opt-in marker: presence of any lstat entry blocks direct launch."""
+    try:
+        os.lstat(Path.home() / ".config" / "telegram-owner" / "direct-disabled")
+    except FileNotFoundError:
+        return False
+    except (OSError, RuntimeError, ValueError):
+        raise client._Error("INVALID_CONFIG") from None
+    return True
+
+
 class Route:
-    def __init__(self, args, cfg, base):
+    def __init__(self, args, cfg, base, *, allow_direct=True):
         self.base, self.store = Path(base), Store()
         cli = {k: getattr(args, k, None) for k in ("owner_config", "owner_root")}
         source = cli if any(v is not None for v in cli.values()) else cfg
@@ -56,6 +82,8 @@ class Route:
         self.enabled = bool(selected)
         self.config_path = self.registry = self.root = self.managed = None
         if not selected:
+            if allow_direct and _direct_disabled():
+                raise client._Error(DIRECT_DISABLED)
             return
         if len(selected) != 1:
             raise client._Error("INVALID_CONFIG")
@@ -106,6 +134,10 @@ class Route:
 
 
 def emit(reply, args):
+    if reply.get("code") == DIRECT_DISABLED:
+        reply = dict(reply, next_step=DIRECT_HINT, exit_code=2)
+        if getattr(args, "json", False):
+            print(DIRECT_HINT, file=sys.stderr)
     if getattr(args, "json", False):
         print(json.dumps(reply, ensure_ascii=False))
     else:
