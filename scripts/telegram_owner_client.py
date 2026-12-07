@@ -156,7 +156,7 @@ def _read_bytes(store, path, limit):
     return data
 
 
-def _heartbeat_state(store, root, clock):
+def _heartbeat_state(store, root, clock, *, allow_offline=False):
     try:
         path = root / "heartbeat.json"
         info = _private(store, path, "file")
@@ -171,7 +171,11 @@ def _heartbeat_state(store, root, clock):
             return "ready"
         if hb["state"] == "degraded" and 0 <= age <= RECOVERY_HEARTBEAT_MAX_AGE:
             return "degraded"
+        if allow_offline and age >= 0 and hb["state"] in ("ready", "degraded"):
+            return "offline"
         return None
+    except FileNotFoundError:
+        return "offline" if allow_offline else None
     except (OSError, ValueError, TypeError, KeyError, _Error):
         return None
 
@@ -417,8 +421,8 @@ def _wait(store, root, request, digest, clock, deadline):
         clock.sleep_sync(min(0.1, remaining))
 
 
-def _accepted(store, root, request, digest, clock, deadline, degraded):
-    if degraded:
+def _accepted(store, root, request, digest, clock, deadline, deferred):
+    if deferred:
         st = _status(store, root, request["request_id"])
         if st is not None and st.get("request_hash") != digest:
             raise _Error("REQUEST_ID_CONFLICT")
@@ -553,13 +557,11 @@ def _safe_registry_file(store, path):
 
 
 def _recovery_allowed(request, clock):
-    """Admit plain reads and immediate sends while the owner recovers."""
+    """Admit bounded refresh requests while the owner recovers."""
     try:
         created, expires, now = request["created_at"], request["expires_at"], clock.utc()
         if not _number(created) or created > now:
             return False
-        if _immediate_send(request):
-            return expires is None or _number(expires) and created <= now < expires <= created + WEEK
         return (request["operation"] == "refresh" and _number(expires)
                 and now < expires <= created + RECOVERY_ENVELOPE)
     except (KeyError, TypeError, AttributeError):
@@ -589,13 +591,18 @@ def _recovery_registry(store, root, account, config):
 
 
 def _admit(store, root, request, clock, config):
-    """Return (degraded, registry); the registry is loaded only for degraded intake."""
-    state = _heartbeat_state(store, root, clock)
+    """A registered send spool accepts work independently of its worker."""
+    send = request["operation"] == "send"
+    state = _heartbeat_state(store, root, clock, allow_offline=send)
     if state == "ready":
-        return False, None
-    if state != "degraded" or not _recovery_allowed(request, clock):
+        return state, None
+    if send and state in ("degraded", "offline"):
+        created = request["created_at"]
+        if not _number(created) or created > clock.utc():
+            raise _Error("OWNER_UNAVAILABLE", 7)
+    elif state != "degraded" or not _recovery_allowed(request, clock):
         raise _Error("OWNER_UNAVAILABLE", 7)
-    return True, _recovery_registry(store, root, request["account"], config)
+    return state, _recovery_registry(store, root, request["account"], config)
 
 
 def submit(owner_root: Path, request: dict, *, clock, timeout: float = 30,
@@ -626,10 +633,11 @@ def submit(owner_root: Path, request: dict, *, clock, timeout: float = 30,
             raise _Error("INVALID_REQUEST") from None
         exists, st = _existing(store, root, request, digest)
         if exists:
-            degraded = _heartbeat_state(store, root, clock) == "degraded"
-            return _accepted(store, root, request, digest, clock, deadline, degraded)
+            state = _heartbeat_state(store, root, clock)
+            deferred = state == "degraded" or (request.get("operation") == "send" and state != "ready")
+            return _accepted(store, root, request, digest, clock, deadline, deferred)
         data, files = _validate(request, clock)
-        degraded, registry = _admit(store, root, request, clock, installation_config)
+        state, registry = _admit(store, root, request, clock, installation_config)
         sources = (_local_deny(request, registry, store) if registry is not None and files
                    else _sources(store, files))
         # Hold the shared quota lock throughout reservation/copy/publication.
@@ -638,7 +646,7 @@ def submit(owner_root: Path, request: dict, *, clock, timeout: float = 30,
             exists, st = _existing(store, root, request, digest)
             if not exists:
                 _validate(request, clock)
-                degraded, registry = _admit(store, root, request, clock, installation_config)
+                state, registry = _admit(store, root, request, clock, installation_config)
                 if registry is not None and files:
                     sources = _local_deny(request, registry, store)
                 size = _quota(store, root, request, data, files)
@@ -661,7 +669,7 @@ def submit(owner_root: Path, request: dict, *, clock, timeout: float = 30,
                     outbox = root / "outbox"
                     _ensure_directory(store, outbox)
                     _validate(request, clock)
-                    degraded, registry = _admit(store, root, request, clock, installation_config)
+                    state, registry = _admit(store, root, request, clock, installation_config)
                     if registry is not None and files:
                         _local_deny(request, registry, store)
                     store.publish(package, outbox / request["request_id"])
@@ -669,9 +677,12 @@ def submit(owner_root: Path, request: dict, *, clock, timeout: float = 30,
                 except OSError as error:
                     # A failure after rename must never remove the accepted id.
                     published = _inspect(store, root / "outbox" / request["request_id"]) is not None
-                    if not published:
-                        raise _Error("LIMIT_EXCEEDED" if error.errno == errno.EFBIG else
-                                     "ATTACHMENT_DENIED" if files else "INVALID_REQUEST") from None
+                    if published:
+                        reply = _reply(request, "WAIT_TIMEOUT", 4, state="queued")
+                        reply["next_step"] = "Подтверждение записи неизвестно. Проверь прежний request_id."
+                        return reply
+                    raise _Error("LIMIT_EXCEEDED" if error.errno == errno.EFBIG else
+                                 "ATTACHMENT_DENIED" if files else "INVALID_REQUEST") from None
                 finally:
                     try:
                         if not published and package is not None and _inspect(store, package) is not None:
@@ -679,7 +690,7 @@ def submit(owner_root: Path, request: dict, *, clock, timeout: float = 30,
                     finally:
                         if writer is not None:
                             writer.__exit__(None, None, None)
-        return _accepted(store, root, request, digest, clock, deadline, degraded)
+        return _accepted(store, root, request, digest, clock, deadline, state != "ready")
     except _Error as error:
         return _reply(request, error.code, error.exit_code,
                       state="unavailable" if error.code == "OWNER_UNAVAILABLE" else "rejected")
@@ -898,12 +909,8 @@ def dry_run(owner_root: Path, request: dict, *, installation_config: Path | None
         except (FileNotFoundError, PermissionError):
             return _reply(request, "OWNER_UNAVAILABLE", 7, state="unavailable", result=report)
         _infrastructure(store, root)
-        state = _heartbeat_state(store, root, clock)
-        if state is None or state == "degraded" and not _recovery_allowed(request, clock):
-            return _reply(request, "OWNER_UNAVAILABLE", 7, state="unavailable", result=report)
-        if state == "degraded":
-            registry = _recovery_registry(store, root, request.get("account"), installation_config)
-        else:
+        state, registry = _admit(store, root, request, clock, installation_config)
+        if registry is None:
             registry = (_registry(store, installation_config) if installation_config is not None
                         else _own_registry(root, request["account"], store))
         if request["account"] not in registry["accounts"]:
@@ -927,12 +934,12 @@ def dry_run(owner_root: Path, request: dict, *, installation_config: Path | None
                 raise _Error("ATTACHMENT_DENIED")
         last = read_last_account_status(root, request["account"], store=store)
         reply = check_local_pace(request, last, clock=clock)
-        if installation_config is None and state != "degraded":
+        if installation_config is None and state == "ready":
             reply["result"]["message"] += "; denylist соседних экземпляров не проверен"
-        if state == "degraded" and isinstance(reply.get("result"), dict):
-            reply["result"]["owner_state"] = "degraded"
+        if state != "ready" and isinstance(reply.get("result"), dict):
+            reply["result"]["owner_state"] = state
             if "message" in reply["result"]:
-                reply["result"]["message"] += "; владелец восстанавливается, прием подтверждается только после публикации"
+                reply["result"]["message"] += ". Обработка отложена. Приём подтверждается после публикации."
         return reply
     except _Error as error:
         return _reply(request, error.code, error.exit_code, result=report,

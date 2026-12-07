@@ -55,8 +55,12 @@ class PacedQueueEdges(Base):
                     special = {key: special[key] for key in ('schema_version', 'account',
                                'request_id', 'created_at', 'expires_at')}
                     special.update(operation='read_folder', folder_id='default', since=int(NOW), cursors={})
-                self.assertEqual(self.submit(special)['code'], 'OWNER_UNAVAILABLE')
-        self.assertFalse((self.root / 'outbox').exists())
+                expected = 'OWNER_UNAVAILABLE' if mode == 'folder' else 'QUEUED'
+                reply = self.submit(special)
+                self.assertEqual(reply['code'], expected)
+                package = self.root / 'outbox' / special['request_id'] / 'request.json'
+                self.assertEqual(package.is_file(), mode != 'folder')
+        self.assertEqual(len(list((self.root / 'outbox').iterdir())), 2)
 
     def test_recovery_rejects_protected_attachment_before_copy(self):
         from hashlib import sha256

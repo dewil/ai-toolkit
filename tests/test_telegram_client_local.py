@@ -58,9 +58,11 @@ class ClientLocal(Base):
         self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
         self.assertEqual(self.store.log, [])
 
-    def test_dry_run_requires_ready_heartbeat(self):
+    def test_dry_run_uses_the_registered_queue_without_worker_heartbeat(self):
         (self.root / "heartbeat.json").unlink()
-        self.assertEqual(self.dry(send_request())["code"], "OWNER_UNAVAILABLE")
+        reply = self.dry(send_request())
+        self.assertEqual(reply["code"], "LOCAL_CHECK_OK")
+        self.assertEqual(reply["result"]["owner_state"], "offline")
         self.assertEqual(self.store.log, [])
 
     def test_dry_run_refuses_wrong_registry_root(self):
@@ -258,10 +260,16 @@ class ClientLocal(Base):
             raise OSError(errno.EIO, "fsync")
 
         self.store.publish = publish
-        request = send_request()
-        reply = self.client.submit(self.root, request, clock=self.clock, timeout=0, store=self.store)
-        self.assertEqual(reply["code"], "WAIT_TIMEOUT")
-        self.assertTrue((self.root / "outbox" / request["request_id"] / "request.json").exists())
+        for age in (0, 3600):
+            with self.subTest(age=age):
+                write_heartbeat(self.root, age=age)
+                request = send_request()
+                reply = self.client.submit(
+                    self.root, request, clock=self.clock, timeout=0, store=self.store,
+                    installation_config=self.env.registry_path,
+                )
+                self.assertEqual((reply["code"], reply["request_id"]), ("WAIT_TIMEOUT", request["request_id"]))
+                self.assertTrue((self.root / "outbox" / request["request_id"] / "request.json").exists())
 
     def test_spool_temporary_removed_after_listing_does_not_refuse_submit(self):
         temporary = self.root / "status" / ".atomic-write.tmp"
