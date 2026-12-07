@@ -143,7 +143,8 @@ def envelope(args, operation, account):
     if operation == "send" and immediate:
         expiry = getattr(args, "expires_at", None)
     else:
-        expiry = now + (client.RECOVERY_ENVELOPE if operation == "refresh" else client.WEEK)
+        lifetime = {"refresh": client.RECOVERY_ENVELOPE, "react": 300}.get(operation, client.WEEK)
+        expiry = now + lifetime
     return {"schema_version": 1, "request_id": rid, "created_at": now,
             "expires_at": expiry, "operation": operation, "account": account}
 
