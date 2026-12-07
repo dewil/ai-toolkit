@@ -258,6 +258,14 @@ def _validate(request, clock, *, allow_expired_history=False, check_time=True):
                            or type(v) is not int or not 0 <= v < 2**63 for k, v in cursors.items())):
                 raise _Error("INVALID_REQUEST")
             files = []
+        elif operation == "react":
+            if (set(request) != {"schema_version", "request_id", "operation", "account",
+                                 "created_at", "expires_at", "destination_id", "message_id"}
+                    or not isinstance(request["destination_id"], str) or not request["destination_id"].strip()
+                    or type(request["message_id"]) is not int or not 1 <= request["message_id"] <= 2147483647
+                    or not _number(expires) or not 0 < expires - created <= 300):
+                raise _Error("INVALID_REQUEST")
+            files = []
         elif operation in ("refresh", "download", "reload_history"):
             if operation == "refresh" and request["checkpoint"] is not True:
                 raise _Error("INVALID_REQUEST")

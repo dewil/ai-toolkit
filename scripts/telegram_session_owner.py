@@ -35,7 +35,7 @@ from telegram_mirror import Mirror
 RPC_TIMEOUTS = {
     "folder_channels": 60, "folder_messages": 60,"connect": 240, "disconnect": 15, "resolve": 30, "resolve_topic": 30,
                 "history": 240, "recent": 60, "events": 60,
-                "upload": 120, "send": 60, "scheduled": 30, "download_attachment": 120}
+                "upload": 120, "send": 60, "react": 30, "scheduled": 30, "download_attachment": 120}
 WATCHDOG_TIMEOUT = 300
 STOP_QUOTA_WAIT = 20  # Leave room in the 30-second systemd stop budget.
 HISTORY_PAGE_SIZE = 100
@@ -1395,7 +1395,8 @@ class Owner:
         if selected is None:
             return False
         package, previous, deferred = selected
-        request = {"request_id": package.name, "operation": "send", "account": self.account}
+        operation = (previous or {}).get("operation", "send")
+        request = {"request_id": package.name, "operation": operation, "account": self.account}
         st = previous or {"request_id": package.name, "request_hash": None, "accepted_at": self.clock.utc(),
                          "result": {"message_ids": [], "scheduled_ids": [],
                                                            "at": None, "verification": "api_ack"}}
@@ -1406,7 +1407,8 @@ class Owner:
             # marker reserves the outcome even if request.json was damaged.
             if previous and previous["state"] == "sending":
                 try:
-                    self._recover_pace(previous.get("pace", {}))
+                    if operation == "send":
+                        self._recover_pace(previous.get("pace", {}))
                 except Exception:
                     self._local_failure(pause=True)
                 else:
@@ -1459,6 +1461,19 @@ class Owner:
                 from telegram_owner_folders import read_folder
                 st["result"] = {}
                 return await read_folder(self, package, request, st, allow_rpc=allow_rpc)
+            if request["operation"] == "react":
+                mirror = self._select_mirror(request)
+                if mirror.topic_id is not None or mirror.peer["kind"] not in ("Chat", "Channel"):
+                    raise client._Error("DESTINATION_NOT_REGISTERED")
+                message_id = request["message_id"]
+                st["result"] = {}
+                st = self._write_status(request, st, "sending", "SENDING")
+                if client._expired(request, self.clock):
+                    raise client._Error("REQUEST_EXPIRED")
+                possible_send = True
+                await self._rpc("react", mirror.peer, message_id)
+                self._write_status(request, st, "sent", "REACTED", result={"message_id": message_id})
+                return True
             if request["schedule"]["remind"]:
                 # This must be durable before upload, including on retry.
                 st = self._write_status(request, st, "queued", "QUEUED")
@@ -1532,7 +1547,8 @@ class Owner:
             return False
         except Exception as error:
             seconds = self._flood_seconds(error)
-            if possible_send and (seconds is None or st["result"].get("scheduled_ids")):
+            if possible_send and (request["operation"] == "react"
+                                  or seconds is None or st["result"].get("scheduled_ids")):
                 if isinstance(error, SendUncertain) and error.message_ids:
                     st["result"]["message_ids"] = error.message_ids
                 if isinstance(error, Disconnected) or seconds is not None:

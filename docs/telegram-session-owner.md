@@ -96,6 +96,17 @@ python3 scripts/telegram-read-folder.py "$FOLDER_ID" --since "$SINCE_EPOCH" --cu
 
 Owner сверяет account с `--instance` и проверяет конфиг, реестр, права и exclusive flock owner_root/session до создания Telethon. При успешном старте он сохраняет в owner_root несекретные installation.json и instance.json для локальных проверок клиентов. Полный актуальный реестр проверяется owner при приеме вложений, в том числе по остановленным экземплярам. При добавлении account сначала обнови общий реестр, затем карту и конфиг нового экземпляра.
 
+### Реакция в зарегистрированной группе
+
+Для согласованной реакции 👀 укажи ID маршрута всего чата и ID сообщения.
+
+```bash
+python3 scripts/telegram-react.py "$DESTINATION_ID" "$MESSAGE_ID" --account "$ACCOUNT" \
+  --owner-config "$OWNER_CONFIG" --send --json
+```
+
+`REACTED` подтверждает применение реакции. При ожидании или неопределённом исходе проверь статус по прежнему UUID. Шлюз не повлияет на паузу между текстовыми сообщениями.
+
 ## Сервис
 
 Скопируй [шаблон unit](../templates/telegram-session-owner.service) в `~/.config/systemd/user/telegram-session-owner@.service`. Замени `<python>`, `<script>`, `<config_dir>` абсолютными путями к Python окружения, scripts/telegram-session-owner.py и каталогу конфигов экземпляров. Оставь `%i`: ExecStart передает `--instance %i --config <config_dir>/%i.json`. В путях с пробелами используй правила quoting systemd.

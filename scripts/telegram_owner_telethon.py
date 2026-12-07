@@ -462,6 +462,14 @@ class Telegram:
             for token in uploads:
                 self._uploads.pop(token, None)
 
+    async def react(self, peer, message_id):
+        request = self.functions.messages.SendReactionRequest(
+            peer=self._entity(peer),
+            msg_id=message_id,
+            reaction=[self.types.ReactionEmoji(emoticon="👀")],
+        )
+        await self._call(self.client(request), sending=True)
+
     async def scheduled(self, peer):
         response = await self._call(self.client(self.functions.messages.GetScheduledHistoryRequest(
             peer=self._entity(peer), hash=0)))

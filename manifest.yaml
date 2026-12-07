@@ -147,6 +147,7 @@ wiki:
   - scripts/telegram-send.py            # отправка сообщения в Telegram-чат
   - scripts/telegram-pull-one.py        # pull одного чата по id в произвольную папку, минуя конфиг
   - scripts/telegram-read-folder.py    # отдельная заявка чтения зарегистрированной папки
+  - scripts/telegram-react.py          # реакция 👀 через шлюз в зарегистрированной группе
   - scripts/telegram-send-one.py        # отправка в один чат по id, минуя конфиг (dry-run гейт, сверка username)
 
 management:
@@ -186,6 +187,7 @@ management:
   - scripts/telegram-send.py            # отправка сообщения в Telegram-чат
   - scripts/telegram-pull-one.py        # pull одного чата по id в произвольную папку, минуя конфиг
   - scripts/telegram-read-folder.py    # отдельная заявка чтения зарегистрированной папки
+  - scripts/telegram-react.py          # реакция 👀 через шлюз в зарегистрированной группе
   - scripts/telegram-send-one.py        # отправка в один чат по id, минуя конфиг (dry-run гейт, сверка username)
   - scripts/redmine-snapshot.py         # snapshot открытых задач команды из Redmine
   - scripts/redmine-deltas.py           # дельты задач для блока "Дельты со вчера" в дейлике
