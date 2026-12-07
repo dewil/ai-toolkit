@@ -17,7 +17,7 @@ def main():
     if not args.send:
         return cli.error(args, "SEND_CONFIRMATION_REQUIRED")
     try:
-        route = cli.Route(args, {}, Path.cwd())
+        route = cli.Route(args, {}, Path.cwd(), allow_direct=False)
         if not route.enabled:
             return cli.error(args, "OWNER_REQUIRED")
         request = cli.envelope(args, "react", args.account)
