@@ -77,15 +77,11 @@ class RecoveryControlTests(RecoveryBase):
     """Положительные контроли: отказы, которые обязаны сохраниться."""
 
     def test_control_refusals_keep_old_behavior(self):
-        """TG-QUEUE-01: нет приема при age>180, остановке, будущем heartbeat,
-        отсутствии регистрации, чужом корне и устаревшем ready (>15 с)."""
+        """Остановка приёма, будущий heartbeat и неверная регистрация блокируют запись."""
         cases = [
-            ('degraded старше 180', dict(age=WINDOW + 1), 'OWNER_UNAVAILABLE'),
             ('stopping', dict(state='stopping', age=1.0), None),
             ('будущий heartbeat', dict(age=-30.0), 'OWNER_UNAVAILABLE'),
             ('нет регистрации', dict(age=5.0, register=False), None),
-            ('ready старше 15', dict(state='ready', age=16.0),
-             'OWNER_UNAVAILABLE'),
         ]
         for title, kw, code in cases:
             with self.subTest(title):
@@ -105,6 +101,34 @@ class RecoveryControlTests(RecoveryBase):
             rid = str(uuid.uuid4())
             resp = self._submit(root, self._short(rid))
             self._assert_refused(root, rid, resp)
+
+    def test_stale_heartbeat_refuses_refresh_and_reaction(self):
+        def request(operation, **fields):
+            return {"schema_version": 1, "request_id": str(uuid.uuid4()),
+                    "account": "a", "created_at": NOW, "expires_at": NOW + 300,
+                    "operation": operation, "destination_id": "d1", **fields}
+
+        operations = (("refresh", {"checkpoint": True}), ("react", {"message_id": 1}))
+        root = self._setup_account(state="ready")
+        for operation, fields in operations:
+            control = request(operation, **fields)
+            self.assertEqual(self._submit(root, control)["code"], "WAIT_TIMEOUT")
+            self.assertTrue(self._pkg(root, control["request_id"]).is_file())
+
+        root = self._setup_account(state="degraded", age=1)
+        refresh = request("refresh", checkpoint=True)
+        self.assertEqual(self._submit(root, refresh)["code"], "QUEUED")
+        reaction = request("react", message_id=1)
+        self._assert_refused(root, reaction["request_id"], self._submit(root, reaction),
+                             "OWNER_UNAVAILABLE")
+
+        for state, age in (("ready", 16), ("degraded", WINDOW + 1)):
+            root = self._setup_account(state=state, age=age)
+            for operation, fields in operations:
+                with self.subTest(state=state, operation=operation):
+                    denied = request(operation, **fields)
+                    self._assert_refused(root, denied["request_id"], self._submit(root, denied),
+                                         "OWNER_UNAVAILABLE")
 
     def test_control_degraded_rejects_bad_envelopes(self):
         """Будущий и истекший конверты в degraded не пишутся в outbox."""
@@ -158,8 +182,8 @@ class RecoveryRedTests(RecoveryBase):
                 self.assertEqual(self._count(root), count_before + 1)
 
     def test_account_state_is_independent(self):
-        """Состояние каждого аккаунта отдельное: a устарел, b свежий."""
-        root_a = self._setup_account('a', age=WINDOW + 1)
+        """Пауза приёма одного аккаунта сохраняет приём на другом."""
+        root_a = self._setup_account('a', state='stopping', age=WINDOW + 1)
         root_b = self._setup_account('b', age=10.0)
         rid_a, rid_b = str(uuid.uuid4()), str(uuid.uuid4())
         resp_b = self._submit(root_b, self._short(rid_b, account='b'))

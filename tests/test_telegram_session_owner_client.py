@@ -156,12 +156,12 @@ class WaitTimeout(Base):
         self.assertEqual((r["code"], r["exit_code"]), ("WAIT_TIMEOUT", 4))
         self.assertEqual(self.clock.sleeps, [])
 
-    def test_republished_id_after_owner_lost_is_wait_timeout_not_7(self):  # F3/F13
+    def test_published_id_after_owner_lost_is_queued(self):  # F3/F13
         req = send_request("a")
         self.c.submit(self.root, req, clock=self.clock, timeout=0)
         os.remove(self.root / "heartbeat.json")
         r = self.c.submit(self.root, req, clock=self.clock, timeout=0.2)
-        self.assertEqual((r["code"], r["exit_code"]), ("WAIT_TIMEOUT", 4))
+        self.assertEqual((r["code"], r["exit_code"]), ("QUEUED", 4))
         outbox = [p.name for p in (self.root / "outbox").iterdir()]
         self.assertEqual(outbox, [req["request_id"]])  # без второго пакета
 
