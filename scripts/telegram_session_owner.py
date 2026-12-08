@@ -370,6 +370,7 @@ class Owner:
         self._pace = {}
         self._stepping = False
         self._queue_cursor = ""
+        self._yield_to_send = False
         self._terminal_ids = set()
         self._outbox_stamp = None
         self._outbox_paths = ()
@@ -1231,6 +1232,21 @@ class Owner:
         stamp = 0 if info is None else info.get("mtime_ns", int(info["mtime"] * 10**9))
         return stamp, package.name
 
+    def _is_send_package(self, package, status):
+        import telegram_owner_client as client
+
+        operation = status.get("operation") if status is not None else None
+        if operation is not None:
+            return operation == "send"
+        path = package / "request.json"
+        try:
+            client._private(self.store, path, "file")
+            request = client._read_json(self.store, path)
+        except (OSError, ValueError, RecursionError, client._Error):
+            # Leave unreadable envelopes for the ordinary validation path.
+            return False
+        return isinstance(request, dict) and request.get("operation") == "send"
+
     def _next_package(self, *, allow_rpc):
         import telegram_owner_client as client
 
@@ -1261,6 +1277,8 @@ class Owner:
             paths = ([p for p in paths if p.name > self._queue_cursor]
                      + [p for p in paths if p.name <= self._queue_cursor])
         deferred = {}
+        prefer_send = allow_rpc and self._yield_to_send
+        fallback = None
         now = self.clock.utc()
         for path in paths:
             st = client._status(self.store, self.root, path.name)
@@ -1271,13 +1289,20 @@ class Owner:
                     deferred.setdefault(delay["peer"], delay["until"])
                     continue
             if st is None or st.get("state") in ("queued", "sending"):
-                self._queue_cursor = path.name
-                return path, st, deferred
+                interrupted = st is not None and st["state"] == "sending"
+                if not prefer_send or interrupted or self._is_send_package(path, st):
+                    self._queue_cursor = path.name
+                    return path, st, deferred
+                if fallback is None:
+                    fallback = path, st, deferred.copy()
+                continue
             # Only the owner writes statuses. Protocol clients never revive a
             # terminal UUID; a new send is published as a new outbox entry.
             if st.get("state") in TERMINAL_STATES:
                 self._terminal_ids.add(path.name)
-        return None
+        if fallback is not None:
+            self._queue_cursor = fallback[0].name
+        return fallback
 
     def _installation(self):
         import telegram_owner_client as client
@@ -1394,6 +1419,8 @@ class Owner:
         selected = self._next_package(allow_rpc=allow_rpc)
         if selected is None:
             return False
+        if allow_rpc:
+            self._yield_to_send = False
         package, previous, deferred = selected
         operation = (previous or {}).get("operation", "send")
         request = {"request_id": package.name, "operation": operation, "account": self.account}

@@ -126,6 +126,75 @@ class FolderRead(Base):
         self.assertFalse((self.root/'outbox'/q['request_id']/'folder-output').exists())
         self.assertIn(('folder_messages',1002,0,SINCE,60),self.port.calls)
 
+    def test_distinct_chats_each_get_a_turn_without_starving_folder(self):
+        from test_telegram_session_owner_fakes import send_request
+
+        folder = self.envelope()
+        write_package(self.root, folder)
+        run(self.owner.step())
+        sends = [send_request(now=self.clock.utc(), peer=peer) for peer in (200, 201)]
+        for request in sends:
+            write_package(self.root, request)
+
+        run(self.owner.step())
+        self.assertEqual(len(self.port.sends()), 1)
+        self.assertEqual(read_status(self.root, folder["request_id"])["code"], "QUEUED")
+        run(self.owner.step())
+        self.assertEqual(read_status(self.root, folder["request_id"])["code"], "FOLDER_READ")
+        self.assertEqual(len(self.port.sends()), 1)
+        run(self.owner.step())
+        self.assertEqual(len(self.port.sends()), 2)
+
+    def test_unreadable_envelope_does_not_block_preferred_send(self):
+        import os
+        from unittest.mock import patch
+        from test_telegram_session_owner_fakes import send_request
+
+        folder = self.envelope()
+        first = write_package(self.root, folder) / "request.json"
+        os.utime(first, (100, 100))
+        run(self.owner.step())
+
+        broken = write_package(self.root, self.envelope()) / "request.json"
+        os.utime(broken, (101, 101))
+        send = send_request(now=self.clock.utc())
+        latest = write_package(self.root, send) / "request.json"
+        os.utime(latest, (102, 102))
+        original = self.store.read
+        faults = []
+
+        def read(path):
+            if Path(path) == broken:
+                faults.append(path)
+                raise RecursionError("synthetic decoder failure")
+            return original(path)
+
+        with patch.object(self.store, "read", side_effect=read):
+            run(self.owner.step())
+        self.assertEqual(len(faults), 1)
+        self.assertEqual(len(self.port.sends()), 1)
+        self.assertEqual(read_status(self.root, send["request_id"])["code"], "SENT")
+        self.assertEqual(read_status(self.root, folder["request_id"])["code"], "QUEUED")
+
+    def test_expired_send_between_channels_does_not_call_telegram(self):
+        from test_telegram_session_owner_fakes import send_request
+
+        folder = self.envelope()
+        write_package(self.root, folder)
+        run(self.owner.step())
+        self.assertEqual(read_status(self.root, folder["request_id"])["code"], "QUEUED")
+
+        expired = send_request(now=self.clock.utc(), expires_at=self.clock.utc() + 1)
+        write_package(self.root, expired)
+        self.clock.advance(1)
+        run(self.owner.step())
+        self.assertEqual(read_status(self.root, expired["request_id"])["code"], "REQUEST_EXPIRED")
+        self.assertEqual(read_status(self.root, folder["request_id"])["code"], "QUEUED")
+        self.assertEqual(self.port.sends(), [])
+
+        run(self.owner.step())
+        self.assertEqual(read_status(self.root, folder["request_id"])["code"], "FOLDER_READ")
+
     def test_unknown_folder_is_refused_before_network(self):
         status=self.request(self.envelope(folder_id='digest-other'))
         self.assertEqual((status['state'],status['code']),('rejected','FOLDER_NOT_REGISTERED'))

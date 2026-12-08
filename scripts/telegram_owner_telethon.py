@@ -6,7 +6,7 @@ the durable owner controls backoff for other operations.
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from contextlib import redirect_stderr
 from datetime import datetime, timezone
 import asyncio
@@ -60,7 +60,7 @@ class Telegram:
                                      raise_last_call_error=True)
         self._entities, self._dialogs, self._aliases = {}, {}, {}
         self._updates, self._uploads = deque(), {}
-        self._overflow = False
+        self._overflow = 0
         self._seq = 0
         self._media_cleanup = {}
         self._media_errors = {}
@@ -88,7 +88,7 @@ class Telegram:
         # Raw includes forum service messages, unlike NewMessage's filter.
         if len(self._updates) >= 1000:
             self._updates.clear()
-            self._overflow = True
+            self._overflow += 1
         self._updates.append(update)
 
     async def connect(self):
@@ -362,10 +362,13 @@ class Telegram:
         if not self.client.is_connected():
             raise Disconnected()
         result = []
+        causes = Counter()
+        queue_depth = len(self._updates)
         if self._overflow:
+            causes["raw_buffer_full"] = self._overflow
             result.append({"kind": "overflow"})
-            self._overflow = False
-        batch = [self._updates.popleft() for _ in range(min(100, len(self._updates)))]
+            self._overflow = 0
+        batch = [self._updates.popleft() for _ in range(min(100, queue_depth))]
         for update in batch:
             self._seq += 1
             sequence = getattr(update, "pts", None) or self._seq
@@ -401,8 +404,13 @@ class Telegram:
                     await self._media(peer, msg)
                 except Exception:
                     # A conversion failure loses no durable cursor: force catch-up.
+                    causes["message_processing_error"] += 1
                     result.append({"kind": "overflow"})
-            elif isinstance(update, (self.types.UpdatesTooLong, self.types.UpdateChannelTooLong)):
+            elif isinstance(update, self.types.UpdatesTooLong):
+                causes["updates_too_long"] += 1
+                result.append({"kind": "overflow"})
+            elif isinstance(update, self.types.UpdateChannelTooLong):
+                causes["channel_too_long"] += 1
                 result.append({"kind": "overflow"})
             elif isinstance(update, (self.types.UpdateShortMessage, self.types.UpdateShortChatMessage)):
                 # Short updates lack the full message context. Catch up only
@@ -410,7 +418,11 @@ class Telegram:
                 # basic Chat groups configured with a positive numeric peer).
                 peer = self._update_peer(update)
                 if peer is not None and any(self._media_configs(peer)):
+                    causes["mirrored_short_update"] += 1
                     result.append({"kind": "overflow"})
+        for cause, count in causes.items():
+            logging.getLogger(__name__).warning(
+                "OWNER_OVERFLOW cause=%s count=%d queue_depth=%d", cause, count, queue_depth)
         return result
 
     async def upload(self, path, name=None):

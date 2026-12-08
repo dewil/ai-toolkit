@@ -161,6 +161,22 @@ class AdapterShortUpdates(unittest.IsolatedAsyncioTestCase):
         u = self.short("UpdateShortMessage", user_id=1, id=10)
         self.assertIn("overflow", self.kinds(await self.events_for(u)))
 
+    async def test_message_processing_failure_logs_only_its_category(self):
+        self.a._entities = {("User", 1): object()}
+
+        async def broken_record(message, sequence):
+            raise RuntimeError("sensitive diagnostic details")
+
+        self.a._record = broken_record
+        update = self.short("UpdateNewMessage", message=types.SimpleNamespace(
+            peer_id=types.SimpleNamespace(user_id=1)))
+        with self.assertLogs("telegram_owner_telethon", "WARNING") as capture:
+            result = await self.events_for(update)
+
+        self.assertIn("overflow", self.kinds(result))
+        self.assertEqual([entry.getMessage() for entry in capture.records],
+                         ["OWNER_OVERFLOW cause=message_processing_error count=1 queue_depth=1"])
+
     async def test_short_message_from_foreign_peer_is_ignored(self):
         u = self.short("UpdateShortMessage", user_id=999, id=10)
         result = await self.events_for(u)

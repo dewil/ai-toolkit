@@ -135,6 +135,8 @@ async def read_folder(owner, package, request, status, *, allow_rpc):
             _write(owner, tracking, client._json(progress))
             if count < len(chapters):
                 owner._write_status(request, status, 'queued', 'QUEUED')
+                # The next step can service one send before resuming the folder.
+                owner._yield_to_send = True
                 return True
         if owner.clock.utc() >= request['expires_at']:
             raise client._Error('REQUEST_EXPIRED')
