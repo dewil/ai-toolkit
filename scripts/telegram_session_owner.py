@@ -1235,13 +1235,14 @@ class Owner:
     def _is_send_package(self, package, status):
         import telegram_owner_client as client
 
-        if status is not None:
-            return status.get("operation") == "send"
+        operation = status.get("operation") if status is not None else None
+        if operation is not None:
+            return operation == "send"
         path = package / "request.json"
         try:
             client._private(self.store, path, "file")
             request = client._read_json(self.store, path)
-        except (OSError, ValueError, client._Error):
+        except (OSError, ValueError, RecursionError, client._Error):
             # Leave unreadable envelopes for the ordinary validation path.
             return False
         return isinstance(request, dict) and request.get("operation") == "send"
