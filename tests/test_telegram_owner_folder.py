@@ -126,6 +126,25 @@ class FolderRead(Base):
         self.assertFalse((self.root/'outbox'/q['request_id']/'folder-output').exists())
         self.assertIn(('folder_messages',1002,0,SINCE,60),self.port.calls)
 
+    def test_expired_send_between_channels_does_not_call_telegram(self):
+        from test_telegram_session_owner_fakes import send_request
+
+        folder = self.envelope()
+        write_package(self.root, folder)
+        run(self.owner.step())
+        self.assertEqual(read_status(self.root, folder["request_id"])["code"], "QUEUED")
+
+        expired = send_request(now=self.clock.utc(), expires_at=self.clock.utc() + 1)
+        write_package(self.root, expired)
+        self.clock.advance(1)
+        run(self.owner.step())
+        self.assertEqual(read_status(self.root, expired["request_id"])["code"], "REQUEST_EXPIRED")
+        self.assertEqual(read_status(self.root, folder["request_id"])["code"], "QUEUED")
+        self.assertEqual(self.port.sends(), [])
+
+        run(self.owner.step())
+        self.assertEqual(read_status(self.root, folder["request_id"])["code"], "FOLDER_READ")
+
     def test_unknown_folder_is_refused_before_network(self):
         status=self.request(self.envelope(folder_id='digest-other'))
         self.assertEqual((status['state'],status['code']),('rejected','FOLDER_NOT_REGISTERED'))
