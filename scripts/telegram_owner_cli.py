@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 import uuid
@@ -212,7 +213,24 @@ def execute(route, request, args, *, dry=False):
                          store=route.store, **extra)
 
 
-def send(route, args, *, account, peer, topic=None, username=None):
+def _proofread_rejection(request, supplied, expected):
+    if supplied is None:
+        reason = "missing"
+    elif re.fullmatch(r"[0-9a-f]{64}", supplied) is None:
+        reason = "malformed"
+    elif supplied != expected:
+        reason = "mismatch"
+    else:
+        return None
+    reply = client._reply(request, "PROOFREAD_REQUIRED", 2, result={"reason": reason})
+    reply["next_step"] = (
+        "Заявка не поставлена в очередь. Примените proofread к финальному тексту, "
+        "повторите dry-run и передайте его отпечаток через --proofread-sha256."
+    )
+    return reply
+
+
+def send(route, args, *, account, peer, topic=None, username=None, require_proofread=False):
     request = envelope(args, "send", account)
     try:
         text = args.text
@@ -220,6 +238,14 @@ def send(route, args, *, account, peer, topic=None, username=None):
             text = "" if sys.stdin.isatty() else sys.stdin.read().rstrip("\n")
         if not text.strip():
             text = ""
+        proofread_hash = None
+        if require_proofread and text:
+            mode = "html" if args.html else "text"
+            proofread_hash = hashlib.sha256(f"{mode}\n{text}".encode("utf-8")).hexdigest()
+            if args.send:
+                rejection = _proofread_rejection(request, args.proofread_sha256, proofread_hash)
+                if rejection is not None:
+                    return emit(rejection, args)
         values = args.file or []
         if any(not isinstance(v, str) or not v.strip() or ".." in Path(v).parts for v in values):
             raise client._Error("INVALID_REQUEST")
@@ -259,6 +285,8 @@ def send(route, args, *, account, peer, topic=None, username=None):
                 raise client._Error("ATTACHMENT_DENIED")
             spec["sha256"] = hashlib.sha256(data).hexdigest()
         reply = execute(route, request, args, dry=not args.send)
+        if not args.send and proofread_hash is not None and reply["code"] == "LOCAL_CHECK_OK":
+            reply = dict(reply, result=dict(reply["result"], proofread_sha256=proofread_hash))
     except client._Error as exc:
         return error(args, exc.code, request, exc.exit_code)
     except (OSError, ValueError, TypeError, KeyError):

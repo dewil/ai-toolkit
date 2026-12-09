@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib.util
+import os
 import random
 import sys
 from datetime import datetime, timedelta, timezone
@@ -304,6 +305,8 @@ def main() -> int:
                              "Телеграм проигрывает такое прямо в ленте - нужно, когда получатель "
                              "слушает на ходу и читать не может")
     parser.add_argument("--send", action="store_true", help="реально отправить (без флага - dry-run)")
+    parser.add_argument("--proofread-sha256", metavar="SHA256",
+                        help="отпечаток из пилотного dry-run после вычитки точной редакции")
     parser.add_argument("--no-pace-check", action="store_true", dest="no_pace_check",
                         help="не проверять паузу после предыдущего сообщения в этот чат "
                              "(см. тот же флаг в telegram-send.py)")
@@ -343,6 +346,10 @@ def main() -> int:
                         help="срок начала обычной отправки через шлюз")
     tgs.owner_cli.arguments(parser)
     args = parser.parse_args()
+    proofread_mode = os.environ.get("TOOLKIT_TELEGRAM_REQUIRE_PROOFREAD", "")
+    if proofread_mode not in ("", "0", "1"):
+        return tgs.owner_cli.error(args, "INVALID_CONFIG")
+    require_proofread = proofread_mode == "1"
     try:
         cfg = tgs.owner_cli.project(tgs.PROJECT_CONFIG_PATH)
         route = tgs.owner_cli.Route(args, cfg, tgs.PROJECT_ROOT)
@@ -351,7 +358,10 @@ def main() -> int:
         if route.enabled:
             peer = SAVED if args.chat_id.strip().lower() == SAVED else int(args.chat_id)
             return tgs.owner_cli.send(route, args, account=args.account, peer=peer,
-                                      topic=args.topic, username=args.username)
+                                      topic=args.topic, username=args.username,
+                                      require_proofread=require_proofread)
+        if require_proofread:
+            return tgs.owner_cli.error(args, "OWNER_REQUIRED")
     except tgs.owner_cli.client._Error as exc:
         return tgs.owner_cli.error(args, exc.code)
     except (OSError, ValueError, KeyError, TypeError):
