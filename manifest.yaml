@@ -18,6 +18,7 @@
 # что он нужен проектам нескольких типов одновременно; сборка дедуплицирует его.
 
 universal:
+  - skills/project-ontology/SKILL.md    # первый запуск нового проекта: термины, сущности и связи
   - skills/memory-search/SKILL.md       # read-only MCP поиск по текущему клиенту и свежая файловая память
   - scripts/memory-mcp.py              # stdio MCP адаптер существующего локального backend, без admin/actions
   - scripts/memory-vector.py           # Linux: общий индексатор и backend поиска, настройки задает оператор
