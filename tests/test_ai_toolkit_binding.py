@@ -134,5 +134,37 @@ class BindingTests(unittest.TestCase):
         self.assertFalse(denied.stdout)
 
 
+    def test_move_plan_checks_actual_bytes_without_writes(self):
+        self.install(self.old)
+        root = self.project("alpha", self.old)
+        path = root / "scripts" / "demo.py"
+        path.parent.mkdir()
+        path.write_text(TOOL)
+        path.chmod(0o755)
+        state_path = root / ".AI" / "canon" / "canon.state.json"
+        state = json.loads(state_path.read_text())
+        state["source_files"]["scripts/demo.py"]["mode"] = "100755"
+        state_path.write_text(json.dumps(state))
+        before = state_path.read_bytes()
+        def plan():
+            r = self.invoke("plan-relocate", "--root", str(root))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout)
+        observed = plan()
+        self.assertEqual(observed["files"][0]["status"], "eligible")
+        self.assertEqual(observed, plan())
+        self.assertEqual(path.read_text(), TOOL)
+        path.write_text("changed")
+        altered = plan()
+        self.assertEqual(altered["files"][0]["status"], "modified")
+        self.assertNotEqual(altered["plan_sha256"], observed["plan_sha256"])
+        path.write_text(TOOL)
+        intent = root / ".AI" / "canon" / "canon.intent.yaml"
+        intent.write_text(json.dumps({"overrides": ["scripts/demo.py"]}))
+        self.assertEqual(plan()["files"][0]["status"], "excluded")
+        self.assertEqual(path.read_text(), TOOL)
+        self.assertEqual(state_path.read_bytes(), before)
+
+
 if __name__ == "__main__":
     unittest.main()
