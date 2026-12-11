@@ -148,8 +148,7 @@ def proposal(args, root):
     if ab.descriptor(root, JOURNAL) is not None:
         raise Invalid('Pending sync: recover first')
     config, intent, old = metadata(root)
-    if ab.external_tool_paths(old):
-        raise Invalid('This sync version cannot update external tool placement')
+    previous_tools = ab.external_tool_sources(old)
     get, origin = ab.loader(args)
     raw = get('manifest.yaml')
     sections = ab.manifest(raw.decode())
@@ -158,6 +157,27 @@ def proposal(args, root):
     selected = sorted({p for t in ['universal'] + config['project_type'] for p in sections[t]})
     ab.validate_paths(selected)
     upstream = {p: get(p) for p in selected}
+    external = set(previous_tools)
+    new_placement = None
+    if external:
+        exclusions = set(intent['local_only'] + intent['skip_sync'] + intent['overrides'])
+        if external & exclusions or not external <= set(selected) or args.retire_source:
+            raise Invalid('External tool retirement or local override requires a separate plan')
+        external.update(path for path in selected if path not in old['source_files']
+                        and path not in exclusions and ab.is_tool_source(path))
+        revision = origin.get('commit_sha')
+        if not re.fullmatch(r'[0-9a-f]{40}', str(revision)):
+            raise Invalid('External tool update requires a pinned source revision')
+        manifest_hash = ab.sha(raw)
+        with ab.tool_store() as store:
+            receipt = ab.verify_tool_generation(store, revision)
+        if receipt['manifest_sha256'] != manifest_hash:
+            raise Invalid('Local package differs from the update manifest')
+        for path in external:
+            if receipt['files'].get(path, {}).get('sha256') != ab.sha(upstream[path]):
+                raise Invalid(f'Local package differs from the update source: {path}')
+        new_placement = {'schema_version': 1, 'revision': revision,
+                         'manifest_sha256': manifest_hash, 'paths': sorted(external)}
     template = get('templates/ai/START.md')
     if sum(map(len, upstream.values())) + len(raw) + len(template) > ab.MAX_PACKAGE:
         raise Invalid('Source package too large')
@@ -214,7 +234,11 @@ def proposal(args, root):
             continue
         cur = regular(root, target)
         base = old['source_files'].get(path)
-        data = ab.read_file(root, target) if cur else None
+        if path in previous_tools:
+            data = previous_tools[path]
+            cur = {'kind': 'file', 'sha256': ab.sha(data), 'mode': int(base['mode'], 8) & 0o777}
+        else:
+            data = ab.read_file(root, target) if cur else None
         new = upstream.get(path)
         reason = None
         if path in intent['local_only']:
@@ -249,14 +273,18 @@ def proposal(args, root):
             state['source_files'][path] = {'path': target, 'sha256': ab.sha(new), 'blob_sha': ab.blob(new),
                                           'mode': '100755' if path.startswith('scripts/') else '100644'}
             mode = 0o755 if path.startswith('scripts/') else 0o644
-            if cur != {'kind': 'file', 'sha256': ab.sha(new), 'mode': mode}:
+            if path not in external and cur != {'kind': 'file', 'sha256': ab.sha(new), 'mode': mode}:
                 file_changes[target] = (new, mode)
         if data is not None and (base is not None or path in intent['local_only'] or cls == 'new'):
             effective[path] = data
     state['local_files'] = sorted(intent['local_only'])
-    catalogue = '\n'.join(f'- [{ab.destination(p)}]({ab.destination(p)[4:]})' for p in effective if not p.startswith('scripts/'))
+    catalogue = '\n'.join(f'- [{ab.destination(p)}]({ab.destination(p)[4:]})'
+                          for p in effective if not p.startswith('scripts/') and p not in external)
     text = template.decode()
     start = (text.replace('{{CATALOG}}', catalogue) if '{{CATALOG}}' in text else text + '\n' + catalogue + '\n').encode()
+    if new_placement:
+        state['tool_placement'] = new_placement
+        start += TOOL_GUIDE
     outputs, ctx = ab.context(config, effective, start, ab.json_file(root, ab.POLICY))
     canonical = {p: {'sha256': ab.sha(v), 'blob_sha': ab.blob(v)} for p, v in upstream.items()}
     origin['manifest_sha256'] = ab.sha(raw)
@@ -305,6 +333,8 @@ def proposal(args, root):
     if retired:
         value['schema_version'] = 2
         value['retire_sources'] = sorted(retired)
+    if new_placement:
+        value['schema_version'] = 3
     value['plan_sha256'] = digest(value)
     return value
 
@@ -319,14 +349,14 @@ def valid_descriptor(desc, directory=False):
 
 
 def validate_future(root, journal):
-    if (not isinstance(journal, dict) or type(journal.get('schema_version')) is not int or journal.get('schema_version') not in (1, 2)
+    if (not isinstance(journal, dict) or type(journal.get('schema_version')) is not int or journal.get('schema_version') not in (1, 2, 3)
             or journal.get('kind') != 'ai-sync' or journal.get('root') != str(root)
             or journal.get('project_id') != ab.json_file(root, ab.PROJECT).get('project_id')):
         raise Invalid('Foreign sync journal')
     retirement = journal.get('retire_sources', [])
     if (not isinstance(retirement, list) or any(not isinstance(p, str) for p in retirement)
             or retirement != sorted(set(retirement))
-            or (journal['schema_version'] == 1 and 'retire_sources' in journal)
+            or (journal['schema_version'] != 2 and 'retire_sources' in journal)
             or (journal['schema_version'] == 2 and not retirement)):
         raise Invalid('Invalid retirement journal version/list')
     retired_destinations = {ab.destination(p) for p in retirement}
@@ -377,7 +407,25 @@ def validate_future(root, journal):
     ab.validate_state(old, config)
     if pending[ab.STATE]['before']['sha256'] != ab.sha(old_bytes):
         raise Invalid('Original state receipt differs')
+    external = ab.external_tool_paths(state)
+    old_external = ab.external_tool_paths(old)
+    intent = ab.json_file(root, ab.INTENT)
+    excluded = set(intent['local_only'] + intent['skip_sync'] + intent['overrides'])
+    loaded_tools = {}
     mutable = {'source', 'source_files', 'local_files', 'context', 'sync'}
+    if journal['schema_version'] == 3:
+        expected = old_external | {path for path in set(state['source_files']) - set(old['source_files'])
+                                   if ab.is_tool_source(path) and path not in excluded}
+        if not old_external or external != expected or external & excluded:
+            raise Invalid('External tool placement differs from the prior state')
+        for path in external:
+            target = ab.destination(path)
+            if target in pending or ab.descriptor(root, target, hash_file=False) is not None:
+                raise Invalid('Update would write an external tool inside the project')
+        loaded_tools = ab.external_tool_sources(state)
+        mutable.add('tool_placement')
+    elif old_external or external:
+        raise Invalid('External tools require a version 3 sync journal')
     if {k: v for k, v in old.items() if k not in mutable} != {k: v for k, v in state.items() if k not in mutable}:
         raise Invalid('Protected state metadata changed')
     if set(old['source_files']) - set(state['source_files']) != set(retirement):
@@ -413,6 +461,8 @@ def validate_future(root, journal):
     if state.get('local_files', []) != sorted(intent['local_only']):
         raise Invalid('Future local ownership differs')
     for p, receipt in state['source_files'].items():
+        if p in loaded_tools:
+            continue
         action = pending.get(ab.destination(p))
         if p in old['source_files'] and action is not None:
             before = action['before']
@@ -427,7 +477,8 @@ def validate_future(root, journal):
                 raise Invalid('New upstream receipt differs')
     if state['project_id'] != journal['project_id'] or state['source'] != journal['source']:
         raise Invalid('Future state binding differs')
-    sources = {p: future(ab.destination(p)) for p in sorted(set(state['source_files']) | set(state.get('local_files', [])))}
+    sources = {p: loaded_tools[p] if p in loaded_tools else future(ab.destination(p))
+               for p in sorted(set(state['source_files']) | set(state.get('local_files', [])))}
     if {p: ab.sha(v) for p, v in sources.items()} != journal['effective_sha256']:
         raise Invalid('Future source receipts differ')
     if state.get('sync', {}).get('schema_version') != 1 or state['sync'].get('managed_start_sha256') != ab.sha(future(START)):
@@ -437,7 +488,7 @@ def validate_future(root, journal):
         raise Invalid('Future context differs')
     intent = ab.json_file(root, ab.INTENT)
     forbidden = set(intent['local_only']) | set(intent['skip_sync']) | set(intent['overrides'])
-    allowed = {ab.destination(p) for p in state['source_files'] if p not in forbidden} | {START, ab.STATE, *outputs, *archives}
+    allowed = {ab.destination(p) for p in state['source_files'] if p not in forbidden | external} | {START, ab.STATE, *outputs, *archives}
     parents = {str(parent) for p in allowed for parent in PurePosixPath(p).parents if str(parent) != '.'}
     # Parent directory actions intentionally precede their descendants. Validate
     # collisions among approved file destinations; directories must be exact
