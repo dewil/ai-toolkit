@@ -50,6 +50,8 @@ ALLOWED_ENV = (
 NPM_HOME_EXEC = re.compile(
     rb'exec "\$(?:HOME|\{HOME\})/([A-Za-z0-9._/-]+)/bin/codex" "\$@"'
 )
+VPN_HTTP_PROXY = "http://127.0.0.1:1081"
+VPN_LOCAL_NO_PROXY = "localhost,127.0.0.1,::1"
 EVAL_VERSION = "0.162.1"
 EVAL_PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
 
@@ -148,6 +150,36 @@ def npm_package_metadata(package, names):
         raise PreflightError("invalid Codex npm package metadata") from None
 
 
+def npm_vpn_backend(wrapper, entrypoint):
+    """Recognize the launcher contract without sourcing or binding the wrapper."""
+    backend = wrapper.with_name("codex.real")
+    expected = {
+        b"_BACKEND=": b"_BACKEND='" + os.fsencode(backend) + b"'",
+        b"_ORIG_PATH=": b"_ORIG_PATH='" + os.fsencode(entrypoint) + b"'",
+        b"HTTP_PROXY=": b'HTTP_PROXY="' + VPN_HTTP_PROXY.encode() + b'"',
+        b"HTTPS_PROXY=": b'HTTPS_PROXY="' + VPN_HTTP_PROXY.encode() + b'"',
+    }
+    try:
+        info = wrapper.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.getuid())
+                or info.st_mode & 0o022 or not os.access(wrapper, os.X_OK)):
+            raise ValueError
+        with wrapper.open("rb") as stream:
+            raw = stream.read(8193)
+        if len(raw) > 8192 or b"\x00" in raw or b"\r" in raw:
+            raise ValueError
+        lines = raw.rstrip(b"\n").split(b"\n")
+        if (lines[:2] != [b"#!/usr/bin/env bash", b"# vpn-egress-wrapper v2"]
+                or lines[-1] != b'exec "$_BACKEND" "$@"'):
+            raise ValueError
+        for key, value in expected.items():
+            if [line for line in lines if line.lstrip().startswith(key)] != [value]:
+                raise ValueError
+    except (OSError, ValueError):
+        raise PreflightError("unsupported Codex npm VPN wrapper; expected vpn-egress-wrapper v2") from None
+    return backend
+
+
 def npm_wrapper_installation(codex, executable, home, protected):
     """Recognize the literal npm shim wrapper without executing or sourcing it."""
     try:
@@ -182,12 +214,14 @@ def npm_wrapper_installation(codex, executable, home, protected):
     package = prefix / "lib" / "node_modules" / "@openai" / "codex"
     entrypoint = package / "bin" / "codex.js"
     try:
-        valid = (prefix.resolve(strict=True) == prefix
-                 and shim.parent.resolve(strict=True) == shim.parent
-                 and entrypoint.is_file() and entrypoint.resolve(strict=True) == entrypoint
+        if prefix.resolve(strict=True) != prefix or shim.parent.resolve(strict=True) != shim.parent:
+            raise ValueError
+        if stat.S_ISREG(shim.lstat().st_mode):
+            shim = npm_vpn_backend(shim, entrypoint)
+        valid = (entrypoint.is_file() and entrypoint.resolve(strict=True) == entrypoint
                  and shim.is_symlink() and shim.resolve(strict=True) == entrypoint
                  and os.access(entrypoint, os.X_OK))
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         valid = False
     if not valid:
         raise PreflightError("invalid or missing Codex npm shim or entrypoint")
@@ -252,9 +286,19 @@ def command(args, forwarded, empty_file):
                 "bubblewrap cannot create a namespace; check bubblewrap installation and namespace permissions"
             )
 
+    executable = codex.resolve(strict=True)
+    wrapper = npm_wrapper_installation(codex, executable, home, (root, codex_home, common))
+    vpn_wrapper = wrapper is not None and wrapper[0].name == "codex.real"
+    launch = codex
+
     cmd = [bwrap, "--die-with-parent", "--unshare-all", "--share-net", "--clearenv"]
     for name in ALLOWED_ENV:
-        if name in os.environ:
+        upper = name.upper()
+        if vpn_wrapper and upper in ("HTTP_PROXY", "HTTPS_PROXY"):
+            cmd.extend(["--setenv", name, VPN_HTTP_PROXY])
+        elif vpn_wrapper and upper == "NO_PROXY":
+            cmd.extend(["--setenv", name, VPN_LOCAL_NO_PROXY])
+        elif not (vpn_wrapper and upper == "ALL_PROXY") and name in os.environ:
             cmd.extend(["--setenv", name, os.environ[name]])
 
     def bind(source, destination=None, writable=False):
@@ -274,11 +318,12 @@ def command(args, forwarded, empty_file):
             bind(path)
     cmd.extend(["--tmpfs", "/tmp", "--tmpfs", str(home), "--proc", "/proc", "--dev", "/dev"])
 
-    executable = codex.resolve(strict=True)
-    wrapper = npm_wrapper_installation(codex, executable, home, (root, codex_home, common))
     if wrapper is not None:
         shim, entrypoint, package, native = wrapper
-        bind(executable)
+        if vpn_wrapper:
+            launch = shim
+        else:
+            bind(executable)
         bind(package)
         if native is not None and not native.is_relative_to(package):
             bind(native)
@@ -294,7 +339,7 @@ def command(args, forwarded, empty_file):
                 bind(native.resolve(), native)
             for native in package.parent.glob("codex-linux-*"):
                 bind(native.resolve(), native)
-    if codex != executable and not str(codex).startswith("/usr/"):
+    if not vpn_wrapper and codex != executable and not str(codex).startswith("/usr/"):
         cmd.extend(["--symlink", str(executable), str(codex)])
     if wrapper is None and package is not None:
         node = shutil.which("node")
@@ -318,7 +363,7 @@ def command(args, forwarded, empty_file):
         print(f"masked {len(masked)} secret paths: " + ", ".join(
             repr(str(path)) for path, _ in masked
         ), file=sys.stderr)
-    cmd.extend(["--chdir", str(root), "--", str(codex), "exec", "-C", str(root), *forwarded])
+    cmd.extend(["--chdir", str(root), "--", str(launch), "exec", "-C", str(root), *forwarded])
     return cmd
 
 
