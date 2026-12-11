@@ -319,6 +319,141 @@ def validate_paths(paths):
                 raise Invalid(f'File/parent collision: {path}')
 
 
+TOOL_RECEIPT = "receipt.json"
+TOOL_HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
+TOOL_SKILL_CODE = {".py", ".sh", ".bash", ".js", ".mjs"}
+
+def is_tool_source(path):
+    safe_relative(path)
+    return path.startswith("scripts/") or (
+        path.startswith("skills/") and PurePosixPath(path).suffix in TOOL_SKILL_CODE
+    )
+
+
+def tool_store_has_marker(directory):
+    for marker in (".obsidian", ".stfolder", ".git", ".AI/project.json"):
+        try:
+            os.stat(marker, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
+@contextlib.contextmanager
+def tool_store(create=False):
+    value = os.environ.get("XDG_DATA_HOME")
+    data_home = Path(value) if value else Path.home() / ".local" / "share"
+    root = data_home / "ai-toolkit" / "tools"
+    if not root.is_absolute() or ".." in root.parts:
+        raise Invalid("The local tool store needs an absolute, normalized path")
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    directory = os.open("/", flags)
+    try:
+        for component in root.parts[1:]:
+            if tool_store_has_marker(directory):
+                raise Invalid("The local tool store must be outside project and sync trees")
+            try:
+                child = os.open(component, flags, dir_fd=directory)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(component, 0o700, dir_fd=directory)
+                except FileExistsError:
+                    pass
+                child = os.open(component, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+            if os.fstat(directory).st_uid not in (0, os.getuid()):
+                raise Invalid("Unsafe owner in the tool store path")
+        info = os.fstat(directory)
+        if tool_store_has_marker(directory) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise Invalid("The local tool store must be a private directory outside the vault")
+        # A directory handle holds the destination even if a path component is
+        # renamed after preflight. This first adapter is Linux-only.
+        yield Path(f"/proc/self/fd/{directory}")
+    finally:
+        os.close(directory)
+
+
+def tool_private(path, kind, modes):
+    info = path.lstat()
+    matches = stat.S_ISDIR(info.st_mode) if kind == "dir" else stat.S_ISREG(info.st_mode)
+    if (not matches or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) not in modes
+            or kind == "file" and info.st_nlink != 1):
+        raise Invalid(f"Unsafe tool store {kind}: {path.name}")
+    return info
+
+
+def tool_json_object(pairs):
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise Invalid("Duplicate key in tool receipt")
+        data[key] = value
+    return data
+
+
+def tool_walk_error(error):
+    raise error
+
+
+def verify_tool_generation(root, revision, generation=None):
+    if generation is None:
+        generation = root / revision
+        tool_private(generation, "dir", {0o500})
+    index = generation / TOOL_RECEIPT
+    if tool_private(index, "file", {0o400}).st_size > MAX_FILE:
+        raise Invalid("Tool receipt is too large")
+    receipt = json.loads(index.read_bytes(), object_pairs_hook=tool_json_object)
+    if (not isinstance(receipt, dict) or set(receipt) != {
+            "schema_version", "revision", "manifest_sha256", "files"}
+            or type(receipt["schema_version"]) is not int or receipt["schema_version"] != 1
+            or receipt["revision"] != revision
+            or not TOOL_HEX_DIGEST.fullmatch(str(receipt["manifest_sha256"]))):
+        raise Invalid("Invalid tool receipt")
+    files = receipt["files"]
+    if not isinstance(files, dict) or not files:
+        raise Invalid("Invalid tool file index")
+    validate_paths(files)
+    expected_dirs = set()
+    for path, entry in files.items():
+        if (not is_tool_source(path) or not isinstance(entry, dict) or set(entry) != {"sha256", "mode"}
+                or not TOOL_HEX_DIGEST.fullmatch(str(entry["sha256"]))
+                or entry["mode"] not in (0o400, 0o500)):
+            raise Invalid("Invalid indexed tool")
+        expected_dirs.update(p.as_posix() for p in PurePosixPath(path).parents if p.parts)
+    found = set()
+    total = 0
+    for where, dirs, names in os.walk(generation, followlinks=False, onerror=tool_walk_error):
+        folder = Path(where)
+        for name in dirs:
+            child = folder / name
+            if child.relative_to(generation).as_posix() not in expected_dirs:
+                raise Invalid("Unexpected directory in tool generation")
+            tool_private(child, "dir", {0o500})
+        for name in names:
+            child = folder / name
+            path = child.relative_to(generation).as_posix()
+            if path == TOOL_RECEIPT:
+                continue
+            entry = files.get(path)
+            if entry is None:
+                raise Invalid("Unexpected file in tool generation")
+            info = tool_private(child, "file", {entry["mode"]})
+            total += info.st_size
+            if info.st_size > MAX_FILE or total > MAX_PACKAGE:
+                raise Invalid("Installed tool package is too large")
+            if sha(child.read_bytes()) != entry["sha256"]:
+                raise Invalid(f"Installed tool hash mismatch: {path}")
+            found.add(path)
+    if found != set(files):
+        raise Invalid("Incomplete tool generation")
+    return receipt
+
+
+
 def context(config, sources, start, policy):
     mandatory = policy.get('mandatory')
     limit = policy.get('max_bytes')

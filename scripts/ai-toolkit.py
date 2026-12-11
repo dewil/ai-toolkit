@@ -25,73 +25,7 @@ spec = importlib.util.spec_from_file_location(
 bootstrap = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bootstrap)
 Invalid = bootstrap.Invalid
-RECEIPT = "receipt.json"
 HEX_REVISION = re.compile(r"[0-9a-f]{40}")
-HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
-SKILL_CODE = {".py", ".sh", ".bash", ".js", ".mjs"}
-
-
-def tool_path(path):
-    bootstrap.safe_relative(path)
-    return path.startswith("scripts/") or (
-        path.startswith("skills/") and PurePosixPath(path).suffix in SKILL_CODE
-    )
-
-
-def has_marker(directory):
-    for marker in (".obsidian", ".stfolder", ".git", ".AI/project.json"):
-        try:
-            os.stat(marker, dir_fd=directory, follow_symlinks=False)
-        except FileNotFoundError:
-            continue
-        return True
-    return False
-
-
-@contextlib.contextmanager
-def tool_store(create=False):
-    value = os.environ.get("XDG_DATA_HOME")
-    data_home = Path(value) if value else Path.home() / ".local" / "share"
-    root = data_home / "ai-toolkit" / "tools"
-    if not root.is_absolute() or ".." in root.parts:
-        raise Invalid("The local tool store needs an absolute, normalized path")
-    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
-    directory = os.open("/", flags)
-    try:
-        for component in root.parts[1:]:
-            if has_marker(directory):
-                raise Invalid("The local tool store must be outside project and sync trees")
-            try:
-                child = os.open(component, flags, dir_fd=directory)
-            except FileNotFoundError:
-                if not create:
-                    raise
-                try:
-                    os.mkdir(component, 0o700, dir_fd=directory)
-                except FileExistsError:
-                    pass
-                child = os.open(component, flags, dir_fd=directory)
-            os.close(directory)
-            directory = child
-            if os.fstat(directory).st_uid not in (0, os.getuid()):
-                raise Invalid("Unsafe owner in the tool store path")
-        info = os.fstat(directory)
-        if has_marker(directory) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-            raise Invalid("The local tool store must be a private directory outside the vault")
-        # A directory handle holds the destination even if a path component is
-        # renamed after preflight. This first adapter is Linux-only.
-        yield Path(f"/proc/self/fd/{directory}")
-    finally:
-        os.close(directory)
-
-
-def private(path, kind, modes):
-    info = path.lstat()
-    matches = stat.S_ISDIR(info.st_mode) if kind == "dir" else stat.S_ISREG(info.st_mode)
-    if (not matches or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) not in modes
-            or kind == "file" and info.st_nlink != 1):
-        raise Invalid(f"Unsafe tool store {kind}: {path.name}")
-    return info
 
 
 def source_package(repo, revision):
@@ -128,7 +62,7 @@ def source_package(repo, revision):
 
     manifest, _ = read("manifest.yaml")
     sections = bootstrap.manifest(manifest.decode())
-    paths = sorted({path for section in sections.values() for path in section if tool_path(path)})
+    paths = sorted({path for section in sections.values() for path in section if bootstrap.is_tool_source(path)})
     bootstrap.validate_paths(paths)
     if not paths:
         raise Invalid("Manifest selects no tools")
@@ -148,73 +82,6 @@ def source_package(repo, revision):
                   for p, (data, mode) in files.items()},
     }
     return files, receipt
-
-
-def unique_keys(pairs):
-    data = {}
-    for key, value in pairs:
-        if key in data:
-            raise Invalid("Duplicate key in tool receipt")
-        data[key] = value
-    return data
-
-
-def raise_io(error):
-    raise error
-
-
-def verify(root, revision, generation=None):
-    if generation is None:
-        generation = root / revision
-        private(generation, "dir", {0o500})
-    index = generation / RECEIPT
-    if private(index, "file", {0o400}).st_size > bootstrap.MAX_FILE:
-        raise Invalid("Tool receipt is too large")
-    receipt = json.loads(index.read_bytes(), object_pairs_hook=unique_keys)
-    if (not isinstance(receipt, dict) or set(receipt) != {
-            "schema_version", "revision", "manifest_sha256", "files"}
-            or type(receipt["schema_version"]) is not int or receipt["schema_version"] != 1
-            or receipt["revision"] != revision
-            or not HEX_DIGEST.fullmatch(str(receipt["manifest_sha256"]))):
-        raise Invalid("Invalid tool receipt")
-    files = receipt["files"]
-    if not isinstance(files, dict) or not files:
-        raise Invalid("Invalid tool file index")
-    bootstrap.validate_paths(files)
-    expected_dirs = set()
-    for path, entry in files.items():
-        if (not tool_path(path) or not isinstance(entry, dict) or set(entry) != {"sha256", "mode"}
-                or not HEX_DIGEST.fullmatch(str(entry["sha256"]))
-                or entry["mode"] not in (0o400, 0o500)):
-            raise Invalid("Invalid indexed tool")
-        expected_dirs.update(p.as_posix() for p in PurePosixPath(path).parents if p.parts)
-    found = set()
-    total = 0
-    for where, dirs, names in os.walk(generation, followlinks=False, onerror=raise_io):
-        folder = Path(where)
-        for name in dirs:
-            child = folder / name
-            if child.relative_to(generation).as_posix() not in expected_dirs:
-                raise Invalid("Unexpected directory in tool generation")
-            private(child, "dir", {0o500})
-        for name in names:
-            child = folder / name
-            path = child.relative_to(generation).as_posix()
-            if path == RECEIPT:
-                continue
-            entry = files.get(path)
-            if entry is None:
-                raise Invalid("Unexpected file in tool generation")
-            info = private(child, "file", {entry["mode"]})
-            total += info.st_size
-            if info.st_size > bootstrap.MAX_FILE or total > bootstrap.MAX_PACKAGE:
-                raise Invalid("Installed tool package is too large")
-            if bootstrap.sha(child.read_bytes()) != entry["sha256"]:
-                raise Invalid(f"Installed tool hash mismatch: {path}")
-            found.add(path)
-    if found != set(files):
-        raise Invalid("Incomplete tool generation")
-    return receipt
 
 
 @contextlib.contextmanager
@@ -237,7 +104,7 @@ def install(root, repo, revision):
     generation = root / revision
     with install_lock(root):
         if os.path.lexists(generation):
-            if verify(root, revision) != receipt:
+            if bootstrap.verify_tool_generation(root, revision) != receipt:
                 raise Invalid("Existing tool generation disagrees with the trusted source")
             return "up-to-date", receipt
         stage = Path(tempfile.mkdtemp(prefix=".install-", dir=root))
@@ -246,7 +113,7 @@ def install(root, repo, revision):
                 target = stage / path
                 target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
                 bootstrap.atomic_bytes(target, data, mode)
-            bootstrap.atomic_bytes(stage / RECEIPT, bootstrap.encoded(receipt), 0o400)
+            bootstrap.atomic_bytes(stage / bootstrap.TOOL_RECEIPT, bootstrap.encoded(receipt), 0o400)
             for where, _, _ in os.walk(stage, topdown=False):
                 os.chmod(where, 0o500)
                 bootstrap.sync_dir(Path(where))
@@ -277,7 +144,7 @@ def project_record(root, relative):
     data = bootstrap.read_file(root, relative, max_bytes=bootstrap.MAX_FILE)
     if len(data) > bootstrap.MAX_FILE:
         raise Invalid("Project tool metadata is too large")
-    result = json.loads(data, object_pairs_hook=unique_keys)
+    result = json.loads(data, object_pairs_hook=bootstrap.tool_json_object)
     if not isinstance(result, dict):
         raise Invalid("Invalid project tool metadata")
     return result
@@ -303,9 +170,9 @@ def binding_path(store, root):
 
 
 def read_binding(path):
-    if private(path, "file", {0o600}).st_size > bootstrap.MAX_FILE:
+    if bootstrap.tool_private(path, "file", {0o600}).st_size > bootstrap.MAX_FILE:
         raise Invalid("Project tool binding is too large")
-    value = json.loads(path.read_bytes(), object_pairs_hook=unique_keys)
+    value = json.loads(path.read_bytes(), object_pairs_hook=bootstrap.tool_json_object)
     if (not isinstance(value, dict) or set(value) != {
             "schema_version", "root", "project_id", "revision", "allowed", "device", "inode"}
             or type(value["schema_version"]) is not int or value["schema_version"] != 1
@@ -329,7 +196,7 @@ def project_exclusions(root):
 
 
 def validate_project_tool(root, state, receipt, path):
-    if not tool_path(path) or not path.endswith(".py"):
+    if not bootstrap.is_tool_source(path) or not path.endswith(".py"):
         raise Invalid(f"Not a permitted Python tool: {path}")
     metadata = state["source_files"].get(path)
     installed = receipt["files"].get(path)
@@ -348,7 +215,7 @@ def bind_project(store, args):
     identity, revision, state = project_identity(root)
     if revision != args.revision:
         raise Invalid("Requested revision differs from project canon.state.json")
-    receipt = verify(store, revision)
+    receipt = bootstrap.verify_tool_generation(store, revision)
     if len(set(args.allow)) != len(args.allow):
         raise Invalid("Duplicate allowed tool")
     for path in args.allow:
@@ -360,7 +227,7 @@ def bind_project(store, args):
     path = binding_path(store, root)
     with install_lock(store):
         path.parent.mkdir(mode=0o700, exist_ok=True)
-        private(path.parent, "dir", {0o700})
+        bootstrap.tool_private(path.parent, "dir", {0o700})
         if os.path.lexists(path) and read_binding(path) == record:
             status = "up-to-date"
         else:
@@ -375,7 +242,7 @@ def run_tool(store, args):
     path = binding_path(store, root)
     if not os.path.lexists(path):
         raise Invalid("Project has no local tool binding; run bind first")
-    private(path.parent, "dir", {0o700})
+    bootstrap.tool_private(path.parent, "dir", {0o700})
     record = read_binding(path)
     info = root.stat()
     expected = (str(root), identity, revision, info.st_dev, info.st_ino)
@@ -391,7 +258,7 @@ def run_tool(store, args):
         if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o500:
             raise Invalid("Unsafe tool generation directory")
         generation = Path(f"/proc/self/fd/{generation_fd}")
-        receipt = verify(store, revision, generation)
+        receipt = bootstrap.verify_tool_generation(store, revision, generation)
         validate_project_tool(root, state, receipt, tool)
         env = {
             name: value for name, value in os.environ.items()
@@ -409,14 +276,14 @@ def run_tool(store, args):
 def plan_relocation(store, args):
     root = project_root(args.root)
     identity, revision, state = project_identity(root)
-    receipt = verify(store, revision)
+    receipt = bootstrap.verify_tool_generation(store, revision)
     exclusions = project_exclusions(root)
     files = []
     for path, entry in sorted(state["source_files"].items()):
-        if not tool_path(path):
+        if not bootstrap.is_tool_source(path):
             continue
         target = bootstrap.destination(path)
-        if entry["path"] != target or not HEX_DIGEST.fullmatch(str(entry["sha256"])):
+        if entry["path"] != target or not bootstrap.TOOL_HEX_DIGEST.fullmatch(str(entry["sha256"])):
             raise Invalid(f"Invalid managed tool record: {path}")
         mode = entry.get("mode")
         if mode not in ("100644", "100755"):
@@ -465,7 +332,7 @@ def main(argv=None):
         if hasattr(args, "revision") and not HEX_REVISION.fullmatch(args.revision):
             raise Invalid("--revision requires a 40-character lowercase Git commit")
         installing = args.command == "install"
-        with tool_store(create=installing) as root:
+        with bootstrap.tool_store(create=installing) as root:
             if args.command == "run":
                 return run_tool(root, args)
             if args.command == "bind":
@@ -477,7 +344,7 @@ def main(argv=None):
             if installing:
                 status, receipt = install(root, args.source_repo, args.revision)
             else:
-                status, receipt = "ok", verify(root, args.revision)
+                status, receipt = "ok", bootstrap.verify_tool_generation(root, args.revision)
         print(json.dumps({"status": status, "revision": args.revision,
                           "manifest_sha256": receipt["manifest_sha256"],
                           "files": len(receipt["files"])}))
