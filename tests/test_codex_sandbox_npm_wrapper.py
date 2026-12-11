@@ -137,6 +137,60 @@ class NpmWrapperTests(SandboxFixture):
         self.assertTrue(os.access(wrapper, os.X_OK))
 
     # ---- tests ----
+    def vpn_layout(self):
+        lay = self.layout()
+        real_shim = lay.shim.with_name("codex.real")
+        lay.shim.rename(real_shim)
+        text = (
+            "#!/usr/bin/env bash\n# vpn-egress-wrapper v2\n"
+            f"_BACKEND='{real_shim}'\n_ORIG_PATH='{lay.entry}'\n"
+            'HTTP_PROXY="http://127.0.0.1:1081"\nHTTPS_PROXY="http://127.0.0.1:1081"\n'
+            'exit 96 # fixture body must never run\nexec "$_BACKEND" "$@"\n'
+        )
+        self.put(lay.shim, text, 0o755)
+        self.install(wrapper_text(".npm-global"))
+        return lay, real_shim
+
+    def test_vpn_wrapper_mounts_only_validated_backend(self):
+        lay, real_shim = self.vpn_layout()
+        target, _ = self.worktree()
+        self.env.update(HTTP_PROXY="http://192.0.2.1:9", all_proxy="socks5h://192.0.2.2:9",
+                        no_proxy="*")
+        for mode, root in (("audit", None), ("implement", target)):
+            with self.subTest(mode=mode):
+                tokens, _ = self.dry_command(mode=mode, target=root, args=ARGS)
+                self.assert_sequence(tokens, "--symlink", str(lay.entry), str(real_shim))
+                self.assert_sequence(tokens, "--", str(real_shim), "exec", "-C", str(root or self.root), *ARGS)
+                for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                    self.assert_sequence(tokens, "--setenv", name, "http://127.0.0.1:1081")
+                for name in ("NO_PROXY", "no_proxy"):
+                    self.assert_sequence(tokens, "--setenv", name, "localhost,127.0.0.1,::1")
+                self.assertNotIn("socks5h://192.0.2.2:9", tokens)
+                self.assertNotIn("http://192.0.2.1:9", tokens)
+                self.assertFalse(any(under(real(lay.shim), src) for _, src, _ in self.binds(tokens)))
+                self.assertTrue(any(op=="ro-bind" and src==lay.pkg for op,src,_ in self.binds(tokens)))
+                if lay.native:
+                    self.assertTrue(any(op=="ro-bind" and src==lay.native for op,src,_ in self.binds(tokens)))
+                self.assertFalse(any(under(lay.pkg, src) and src!=lay.pkg
+                                     for _,src,_ in self.binds(tokens)))
+                mount = "ro-bind" if mode == "audit" else "bind"
+                self.assertIn((mount, root or self.root, root or self.root), self.binds(tokens))
+        self.no_codex()
+
+    def test_vpn_wrapper_rejects_bad_route_or_backend(self):
+        lay, real_shim = self.vpn_layout()
+        original = lay.shim.read_text()
+        for value in (original.replace("v2", "v3"), original.replace(":1081", ":1082"),
+                      original.replace(str(real_shim), str(lay.others[-1]))):
+            with self.subTest(bad_wrapper=value):
+                self.put(lay.shim, value, 0o755)
+                self.rejected(dry=True, args=ARGS)
+        self.put(lay.shim, original, 0o755)
+        real_shim.unlink()
+        self.rejected(dry=True, args=ARGS)
+        real_shim.symlink_to(lay.others[-1])
+        self.rejected(dry=True, args=ARGS)
+
     def test_exact_forms_mount_only_the_codex_package(self):
         wt, _ = self.worktree()
         forms = ((".npm-global", "$HOME", True, False, "# trusted launcher\n"),
