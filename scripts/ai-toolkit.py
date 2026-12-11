@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 
 # Reuse the manifest grammar and durability helpers from the trusted sibling.
 spec = importlib.util.spec_from_file_location(
@@ -162,9 +163,10 @@ def raise_io(error):
     raise error
 
 
-def verify(root, revision):
-    generation = root / revision
-    private(generation, "dir", {0o500})
+def verify(root, revision, generation=None):
+    if generation is None:
+        generation = root / revision
+        private(generation, "dir", {0o500})
     index = generation / RECEIPT
     if private(index, "file", {0o400}).st_size > bootstrap.MAX_FILE:
         raise Invalid("Tool receipt is too large")
@@ -258,20 +260,174 @@ def install(root, repo, revision):
     return "installed", receipt
 
 
+def project_root(value):
+    if value is not None:
+        root = value.resolve(strict=True)
+        if not root.is_dir():
+            raise Invalid("Choose an existing project directory")
+        return root
+    cwd = Path.cwd().resolve()
+    for root in (cwd, *cwd.parents):
+        if os.path.lexists(root / bootstrap.PROJECT):
+            return root
+    raise Invalid("No project root; pass --root")
+
+
+def project_record(root, relative):
+    data = bootstrap.read_file(root, relative, max_bytes=bootstrap.MAX_FILE)
+    if len(data) > bootstrap.MAX_FILE:
+        raise Invalid("Project tool metadata is too large")
+    result = json.loads(data, object_pairs_hook=unique_keys)
+    if not isinstance(result, dict):
+        raise Invalid("Invalid project tool metadata")
+    return result
+
+
+def project_identity(root):
+    bootstrap.refuse_migration(root)
+    if os.path.lexists(root / bootstrap.JOURNAL):
+        raise Invalid("Project bootstrap has an unfinished operation")
+    config = project_record(root, bootstrap.PROJECT)
+    state = project_record(root, bootstrap.STATE)
+    identity = config["project_id"]
+    revision = state["source"]["commit_sha"]
+    if str(uuid.UUID(identity)) != identity or state["project_id"] != identity:
+        raise Invalid("Project identity differs from state")
+    if not HEX_REVISION.fullmatch(str(revision)):
+        raise Invalid("Project has no exact pinned revision")
+    return identity, revision, state
+
+
+def binding_path(store, root):
+    return store / "bindings" / (bootstrap.sha(os.fsencode(root)) + ".json")
+
+
+def read_binding(path):
+    if private(path, "file", {0o600}).st_size > bootstrap.MAX_FILE:
+        raise Invalid("Project tool binding is too large")
+    value = json.loads(path.read_bytes(), object_pairs_hook=unique_keys)
+    if (not isinstance(value, dict) or set(value) != {
+            "schema_version", "root", "project_id", "revision", "allowed", "device", "inode"}
+            or type(value["schema_version"]) is not int or value["schema_version"] != 1
+            or not isinstance(value["allowed"], list)
+            or not all(isinstance(item, str) for item in value["allowed"])):
+        raise Invalid("Invalid local project binding")
+    return value
+
+
+def validate_project_tool(root, state, receipt, path):
+    if not tool_path(path) or not path.endswith(".py"):
+        raise Invalid(f"Not a permitted Python tool: {path}")
+    metadata = state["source_files"].get(path)
+    installed = receipt["files"].get(path)
+    if (metadata is None or installed is None or metadata.get("path") != bootstrap.destination(path)
+            or metadata.get("sha256") != installed["sha256"]):
+        raise Invalid(f"Tool does not match the project's pinned source: {path}")
+    intent_path = root / bootstrap.INTENT
+    if os.path.lexists(intent_path):
+        intent = project_record(root, bootstrap.INTENT)
+        exclusions = []
+        for key in ("overrides", "skip_sync", "local_only"):
+            entries = intent.get(key, [])
+            if not isinstance(entries, list) or not all(isinstance(item, str) for item in entries):
+                raise Invalid("Invalid canon intent exclusion list")
+            exclusions.extend(entries)
+        if path in exclusions:
+            raise Invalid(f"Tool has a local override or exclusion: {path}")
+    legacy = bootstrap.descriptor(root, metadata["path"])
+    if legacy is not None and (legacy["kind"] != "file" or legacy["sha256"] != installed["sha256"]):
+        raise Invalid(f"Legacy tool differs from the pinned source: {path}")
+
+
+def bind_project(store, args):
+    root = project_root(args.root)
+    identity, revision, state = project_identity(root)
+    if revision != args.revision:
+        raise Invalid("Requested revision differs from project canon.state.json")
+    receipt = verify(store, revision)
+    if len(set(args.allow)) != len(args.allow):
+        raise Invalid("Duplicate allowed tool")
+    for path in args.allow:
+        validate_project_tool(root, state, receipt, path)
+    info = root.stat()
+    record = {"schema_version": 1, "root": str(root), "project_id": identity,
+              "revision": revision, "allowed": sorted(args.allow),
+              "device": info.st_dev, "inode": info.st_ino}
+    path = binding_path(store, root)
+    with install_lock(store):
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        private(path.parent, "dir", {0o700})
+        if os.path.lexists(path) and read_binding(path) == record:
+            status = "up-to-date"
+        else:
+            bootstrap.atomic_bytes(path, bootstrap.encoded(record))
+            status = "bound"
+    return {"status": status, "root": str(root), "revision": revision}
+
+
+def run_tool(store, args):
+    root = project_root(args.root)
+    identity, revision, state = project_identity(root)
+    path = binding_path(store, root)
+    if not os.path.lexists(path):
+        raise Invalid("Project has no local tool binding; run bind first")
+    private(path.parent, "dir", {0o700})
+    record = read_binding(path)
+    info = root.stat()
+    expected = (str(root), identity, revision, info.st_dev, info.st_ino)
+    if tuple(record[key] for key in ("root", "project_id", "revision", "device", "inode")) != expected:
+        raise Invalid("Local tool binding differs from the project root, ID or revision")
+    tool = args.tool if "/" in args.tool else "scripts/" + args.tool
+    if tool not in record["allowed"]:
+        raise Invalid(f"Tool is outside the local project binding: {tool}")
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    generation_fd = os.open(store / revision, flags)
+    try:
+        info = os.fstat(generation_fd)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o500:
+            raise Invalid("Unsafe tool generation directory")
+        generation = Path(f"/proc/self/fd/{generation_fd}")
+        receipt = verify(store, revision, generation)
+        validate_project_tool(root, state, receipt, tool)
+        env = {
+            name: value for name, value in os.environ.items()
+            if not name.startswith(("PYTHON", "LD_", "DYLD_")) and name not in ("BASH_ENV", "ENV")
+        }
+        env["AI_TOOLKIT_PROJECT_ROOT"] = str(root)
+        forwarded = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments
+        command = [sys.executable, "-B", str(generation / tool), *forwarded]
+        result = subprocess.run(command, env=env, pass_fds=(generation_fd,), check=False)
+        return result.returncode if result.returncode >= 0 else 128 - result.returncode
+    finally:
+        os.close(generation_fd)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     prepare = commands.add_parser("install", help="prepare a pinned local generation")
     prepare.add_argument("--source-repo", type=Path, required=True)
     check = commands.add_parser("verify", help="verify an installed generation")
-    for command in (prepare, check):
+    bind = commands.add_parser("bind", help="authorize installed tools for one local project")
+    bind.add_argument("--root", type=Path, required=True)
+    bind.add_argument("--allow", action="append", required=True)
+    run = commands.add_parser("run", help="run a bound tool")
+    run.add_argument("--root", type=Path)
+    run.add_argument("tool")
+    run.add_argument("arguments", nargs=argparse.REMAINDER)
+    for command in (prepare, check, bind):
         command.add_argument("--revision", required=True)
     args = parser.parse_args(argv)
     try:
-        if not HEX_REVISION.fullmatch(args.revision):
+        if args.command != "run" and not HEX_REVISION.fullmatch(args.revision):
             raise Invalid("--revision requires a 40-character lowercase Git commit")
         installing = args.command == "install"
         with tool_store(create=installing) as root:
+            if args.command == "run":
+                return run_tool(root, args)
+            if args.command == "bind":
+                print(json.dumps(bind_project(root, args), ensure_ascii=False))
+                return 0
             if installing:
                 status, receipt = install(root, args.source_repo, args.revision)
             else:
@@ -280,7 +436,8 @@ def main(argv=None):
                           "manifest_sha256": receipt["manifest_sha256"],
                           "files": len(receipt["files"])}))
         return 0
-    except (OSError, ValueError, UnicodeError, RuntimeError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, UnicodeError, RuntimeError, KeyError, TypeError, AttributeError,
+            subprocess.SubprocessError) as error:
         print(f"ai-toolkit: {error}", file=sys.stderr)
         return 2
 
