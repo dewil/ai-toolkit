@@ -88,8 +88,12 @@ def metadata(root, outputs=True):
         raise Invalid('Override requires a known upstream base')
     ab.validate_paths(list(state['source_files']) + exclusions)
     ab.validate_paths([ab.destination(p) for p in set(state['source_files']) | set(exclusions)])
+    external = ab.external_tool_paths(state)
     for path in set(state['source_files']) | set(intent['local_only']):
-        if regular(root, ab.destination(path)) is None:
+        if path in external:
+            if ab.descriptor(root, ab.destination(path), hash_file=False) is not None:
+                raise Invalid(f'Legacy tool copy still present: {path}')
+        elif regular(root, ab.destination(path)) is None:
             raise Invalid(f'Local deletion: {path}')
     sync = state.get('sync')
     if sync is not None and (not isinstance(sync, dict) or type(sync.get('schema_version')) is not int or sync.get('schema_version') != 1):
@@ -144,6 +148,8 @@ def proposal(args, root):
     if ab.descriptor(root, JOURNAL) is not None:
         raise Invalid('Pending sync: recover first')
     config, intent, old = metadata(root)
+    if ab.external_tool_paths(old):
+        raise Invalid('This sync version cannot update external tool placement')
     get, origin = ab.loader(args)
     raw = get('manifest.yaml')
     sections = ab.manifest(raw.decode())
@@ -509,9 +515,160 @@ def finish(root, journal, replay=False):
     ab.sync_dir(root / ab.TXN)
 
 
+RELOCATION = 'ai-toolkit-relocation'
+TOOL_GUIDE = (
+    '\n## Локальные инструменты\n\n'
+    'Инструменты канона установлены вне проекта. В инструкциях команду '
+    '`python3 scripts/NAME.py ARGS` выполняй как '
+    '`ai-toolkit run NAME.py -- ARGS` из корня проекта. '
+    'При запуске из другой папки укажи `--root`.\n'
+).encode()
+
+
+def relocation_proposal(root):
+    refuse_other(root)
+    if ab.descriptor(root, JOURNAL) is not None:
+        raise Invalid('Pending sync: recover first')
+    config, intent, state = metadata(root)
+    if ab.external_tool_paths(state):
+        raise Invalid('Project tools have already been relocated')
+    revision = state['source'].get('commit_sha')
+    if not re.fullmatch(r'[0-9a-f]{40}', str(revision)):
+        raise Invalid('Relocation requires a pinned project revision')
+    exclusions = set(intent['local_only'] + intent['skip_sync'] + intent['overrides'])
+    files = state['source_files']
+    paths = sorted(p for p in files if ab.is_tool_source(p) and p not in exclusions)
+    if not paths:
+        raise Invalid('No participating managed tools')
+    placement = {'schema_version': 1, 'revision': revision,
+                 'manifest_sha256': state['source']['manifest_sha256'], 'paths': paths}
+    future = copy.deepcopy(state)
+    future['tool_placement'] = placement
+    changes = []
+    actions = []
+    with ab.tool_store() as store:
+        receipt = ab.verify_tool_generation(store, revision)
+    if receipt['manifest_sha256'] != placement['manifest_sha256']:
+        raise Invalid('Local package differs from the project manifest')
+    for path in paths:
+        old = files[path]
+        target = ab.destination(path)
+        before = ab.descriptor(root, target)
+        expected = {'kind': 'file', 'sha256': old['sha256'], 'mode': int(old['mode'], 8) & 0o777}
+        match = receipt['files'].get(path, {}).get('sha256') == old['sha256']
+        status = 'relocate' if match and before == expected else 'conflict'
+        changes.append({'canonical': path, 'path': target, 'class': status})
+        if status == 'relocate':
+            actions.append({'path': target, 'before': before, 'after': None})
+    conflicts = [change for change in changes if change['class'] == 'conflict']
+    plan = {'schema_version': 1, 'kind': RELOCATION, 'root': str(root),
+            'project_id': config['project_id'], 'changes': changes, 'conflicts': conflicts}
+    if not conflicts:
+        ab.check(root)
+        start = ab.read_file(root, START)
+        removed_links = {
+            f'- [{ab.destination(path)}]({ab.destination(path)[4:]})'.encode()
+            for path in paths if path.startswith('skills/')
+        }
+        next_start = b''.join(line for line in start.splitlines(keepends=True)
+                              if line.rstrip(b'\r\n') not in removed_links) + TOOL_GUIDE
+        sources = {p: ab.read_file(root, ab.destination(p))
+                   for p in set(files) | set(state.get('local_files', []))}
+        outputs, context = ab.context(config, sources, next_start, ab.json_file(root, ab.POLICY))
+        if any(ab.read_file(root, path) != content for path, content in outputs.items()):
+            raise Invalid('Relocation would unexpectedly rewrite a generated entrypoint')
+        future['context'] = context
+        future.setdefault('sync', {'schema_version': 1})['managed_start_sha256'] = ab.sha(next_start)
+        actions.extend((
+            ab.file_action(START, next_start, ab.descriptor(root, START)),
+            ab.file_action(ab.STATE, ab.encoded(future), ab.descriptor(root, ab.STATE)),
+        ))
+        retained = {ab.PROJECT, ab.INTENT, ab.POLICY, *outputs, *ab.LINKS}
+        retained.update(ab.destination(p) for p in sources if p not in paths)
+        plan['actions'] = actions
+        plan['inputs'] = {p: ab.descriptor(root, p) for p in sorted(retained)}
+    plan['plan_sha256'] = digest(plan)
+    return plan
+
+
+def relocation_authority(store, root, plan_hash):
+    folder = store / 'relocations'
+    path = folder / (ab.sha(os.fsencode(root)) + '.json')
+    info = root.stat()
+    expected = {'root': str(root), 'device': info.st_dev, 'inode': info.st_ino,
+                'plan_sha256': plan_hash}
+    return path, expected
+
+
+def authorize_relocation(store, root, journal):
+    path, expected = relocation_authority(store, root, journal['plan_sha256'])
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    ab.tool_private(path.parent, 'dir', {0o700})
+    if os.path.lexists(path):
+        ab.tool_private(path, 'file', {0o600})
+    ab.atomic_bytes(path, ab.encoded(expected))
+
+
+def check_relocation(store, root, journal):
+    unsigned = {k: v for k, v in journal.items() if k != 'plan_sha256'}
+    plan_hash = journal.get('plan_sha256')
+    if (journal.get('kind') != RELOCATION or journal.get('schema_version') != 1
+            or journal.get('root') != str(root) or journal.get('conflicts') != []
+            or plan_hash != digest(unsigned)):
+        raise Invalid('Invalid relocation journal')
+    authorization, expected = relocation_authority(store, root, plan_hash)
+    ab.tool_private(authorization.parent, 'dir', {0o700})
+    if not os.path.lexists(authorization):
+        raise Invalid('No local authorization for this relocation')
+    ab.tool_private(authorization, 'file', {0o600})
+    if json.loads(authorization.read_bytes()) != expected:
+        raise Invalid('Relocation authorization differs from plan or physical root')
+    actions = journal['actions']
+    if (len(actions) < 3 or actions[-2]['path'] != START
+            or actions[-1]['path'] != ab.STATE):
+        raise Invalid('Relocation must commit state last')
+    state = json.loads(base64.b64decode(actions[-1]['data'], validate=True))
+    config = ab.json_file(root, ab.PROJECT)
+    ab.validate_state(state, config)
+    if state['project_id'] != journal['project_id']:
+        raise Invalid('Project identity differs from relocation')
+    paths = sorted(ab.external_tool_paths(state))
+    if [a['path'] for a in actions[:-2]] != [ab.destination(p) for p in paths]:
+        raise Invalid('Unapproved relocation destinations')
+    for action, path in zip(actions[:-2], paths):
+        source = state['source_files'][path]
+        before = {'kind': 'file', 'sha256': source['sha256'], 'mode': int(source['mode'], 8) & 0o777}
+        if action != {'path': ab.destination(path), 'before': before, 'after': None}:
+            raise Invalid('Relocation deletion differs from trusted source')
+    ab.external_tool_sources(state)
+    return authorization
+
+
+def finish_relocation(store, root, journal, replay=False):
+    authorization = check_relocation(store, root, journal)
+    for action in journal['actions']:
+        for path, desc in journal['inputs'].items():
+            if ab.descriptor(root, path) != desc:
+                raise Invalid(f'Relocation input drift: {path}')
+        for previous in journal['actions']:
+            if ab.descriptor(root, previous['path']) not in (previous['before'], previous['after']):
+                raise Invalid(f'Relocation action drift: {previous["path"]}')
+        current = ab.descriptor(root, action['path'])
+        if current != action['after'] or (not replay and action['before'] == action['after']):
+            install_action(root, action)
+    state = ab.load_state(root)
+    if ab.current_context(root, state)[1] != state['context']:
+        raise Invalid('Relocated context differs')
+    (root / JOURNAL).unlink()
+    ab.sync_dir(root / ab.TXN)
+    authorization.unlink()
+    ab.sync_dir(authorization.parent)
+
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('plan', 'apply', 'check', 'recover'))
+    parser.add_argument('command', choices=('plan', 'apply', 'check', 'recover', 'relocate-plan', 'relocate'))
     parser.add_argument('--root', required=True, type=Path)
     source = parser.add_mutually_exclusive_group()
     source.add_argument('--bundle', type=Path)
@@ -527,7 +684,23 @@ def main(argv=None):
         if args.root.is_symlink() or not root.is_dir():
             raise Invalid('Use an existing actual client root')
         refuse_other(root)
-        if args.command == 'plan':
+        if args.command == 'relocate-plan':
+            p = relocation_proposal(root)
+            print(json.dumps({'status': 'planned', 'applicable': not p['conflicts'],
+                              'plan_sha256': p['plan_sha256'], 'changes': p['changes'],
+                              'conflicts': p['conflicts']}, ensure_ascii=False))
+        elif args.command == 'relocate':
+            if not re.fullmatch('[0-9a-f]{64}', str(args.expect_plan)):
+                raise Invalid('--expect-plan SHA256 is required')
+            with ab.writer(root), ab.tool_store() as store:
+                p = relocation_proposal(root)
+                if p['conflicts'] or p['plan_sha256'] != args.expect_plan:
+                    raise Invalid('Stale or conflicting relocation plan')
+                authorize_relocation(store, root, p)
+                ab.atomic_bytes(root / JOURNAL, ab.encoded(p))
+                finish_relocation(store, root, p)
+            print(json.dumps({'status': 'relocated'}))
+        elif args.command == 'plan':
             p = proposal(args, root)
             print(json.dumps({'status': 'planned' if p['actions'] else 'up-to-date', 'applicable': not p['conflicts'],
                               'plan_sha256': p['plan_sha256'], 'changes': p['changes'], 'conflicts': p['conflicts']}, ensure_ascii=False))
@@ -555,7 +728,12 @@ def main(argv=None):
                 if ab.descriptor(root, JOURNAL) is None:
                     healthy(root)
                 else:
-                    finish(root, ab.json_file(root, JOURNAL), replay=True)
+                    journal = ab.json_file(root, JOURNAL)
+                    if journal.get('kind') == RELOCATION:
+                        with ab.tool_store() as store:
+                            finish_relocation(store, root, journal, replay=True)
+                    else:
+                        finish(root, journal, replay=True)
             print(json.dumps({'status': 'recovered'}))
         return 0
     except (Invalid, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:

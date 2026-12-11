@@ -67,6 +67,11 @@ class ToolRelocationTests(unittest.TestCase):
         self.assertEqual(current["source_files"], self.state["source_files"])
         self.assertEqual(current["tool_placement"]["paths"], [TOOL])
         self.install.client.command("check")
+        after = fixture.snapshot(self.root)
+        for verb in ("check", "recover"):
+            result = self.invoke(verb)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(fixture.snapshot(self.root), after)
 
     def test_exact_plan_refuses_changed_tool_then_relocates(self):
         plan = self.plan()
