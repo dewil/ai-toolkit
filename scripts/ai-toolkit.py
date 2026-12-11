@@ -315,6 +315,19 @@ def read_binding(path):
     return value
 
 
+def project_exclusions(root):
+    if not os.path.lexists(root / bootstrap.INTENT):
+        return set()
+    intent = project_record(root, bootstrap.INTENT)
+    exclusions = set()
+    for key in ("overrides", "skip_sync", "local_only"):
+        entries = intent.get(key, [])
+        if not isinstance(entries, list) or not all(isinstance(item, str) for item in entries):
+            raise Invalid("Invalid canon intent exclusion list")
+        exclusions.update(entries)
+    return exclusions
+
+
 def validate_project_tool(root, state, receipt, path):
     if not tool_path(path) or not path.endswith(".py"):
         raise Invalid(f"Not a permitted Python tool: {path}")
@@ -323,17 +336,8 @@ def validate_project_tool(root, state, receipt, path):
     if (metadata is None or installed is None or metadata.get("path") != bootstrap.destination(path)
             or metadata.get("sha256") != installed["sha256"]):
         raise Invalid(f"Tool does not match the project's pinned source: {path}")
-    intent_path = root / bootstrap.INTENT
-    if os.path.lexists(intent_path):
-        intent = project_record(root, bootstrap.INTENT)
-        exclusions = []
-        for key in ("overrides", "skip_sync", "local_only"):
-            entries = intent.get(key, [])
-            if not isinstance(entries, list) or not all(isinstance(item, str) for item in entries):
-                raise Invalid("Invalid canon intent exclusion list")
-            exclusions.extend(entries)
-        if path in exclusions:
-            raise Invalid(f"Tool has a local override or exclusion: {path}")
+    if path in project_exclusions(root):
+        raise Invalid(f"Tool has a local override or exclusion: {path}")
     legacy = bootstrap.descriptor(root, metadata["path"])
     if legacy is not None and (legacy["kind"] != "file" or legacy["sha256"] != installed["sha256"]):
         raise Invalid(f"Legacy tool differs from the pinned source: {path}")
@@ -402,12 +406,51 @@ def run_tool(store, args):
         os.close(generation_fd)
 
 
+def plan_relocation(store, args):
+    root = project_root(args.root)
+    identity, revision, state = project_identity(root)
+    receipt = verify(store, revision)
+    exclusions = project_exclusions(root)
+    files = []
+    for path, entry in sorted(state["source_files"].items()):
+        if not tool_path(path):
+            continue
+        target = bootstrap.destination(path)
+        if entry["path"] != target or not HEX_DIGEST.fullmatch(str(entry["sha256"])):
+            raise Invalid(f"Invalid managed tool record: {path}")
+        mode = entry.get("mode")
+        if mode not in ("100644", "100755"):
+            raise Invalid(f"Invalid managed tool mode: {path}")
+        expected = {"kind": "file", "sha256": entry["sha256"], "mode": int(mode, 8) & 0o777}
+        old = bootstrap.descriptor(root, target)
+        installed = receipt["files"].get(path)
+        if path in exclusions:
+            status = "excluded"
+        elif not installed or installed["sha256"] != entry["sha256"]:
+            status = "package_mismatch"
+        elif old is None:
+            status = "missing"
+        elif old != expected:
+            status = "modified"
+        else:
+            status = "eligible"
+        size = bootstrap.checked(root, target).lstat().st_size if old and old["kind"] == "file" else 0
+        files.append({"canonical": path, "path": target, "sha256": entry["sha256"], "size": size,
+                      "status": status, "before": old})
+    plan = {"status": "planned", "project_id": identity, "root": str(root), "revision": revision,
+            "manifest_sha256": receipt["manifest_sha256"], "files": files}
+    plan["plan_sha256"] = bootstrap.sha(bootstrap.encoded(plan))
+    return plan
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     prepare = commands.add_parser("install", help="prepare a pinned local generation")
     prepare.add_argument("--source-repo", type=Path, required=True)
     check = commands.add_parser("verify", help="verify an installed generation")
+    plan = commands.add_parser("plan-relocate", help="inspect managed files before relocation")
+    plan.add_argument("--root", type=Path, required=True)
     bind = commands.add_parser("bind", help="authorize installed tools for one local project")
     bind.add_argument("--root", type=Path, required=True)
     bind.add_argument("--allow", action="append", required=True)
@@ -419,7 +462,7 @@ def main(argv=None):
         command.add_argument("--revision", required=True)
     args = parser.parse_args(argv)
     try:
-        if args.command != "run" and not HEX_REVISION.fullmatch(args.revision):
+        if hasattr(args, "revision") and not HEX_REVISION.fullmatch(args.revision):
             raise Invalid("--revision requires a 40-character lowercase Git commit")
         installing = args.command == "install"
         with tool_store(create=installing) as root:
@@ -427,6 +470,9 @@ def main(argv=None):
                 return run_tool(root, args)
             if args.command == "bind":
                 print(json.dumps(bind_project(root, args), ensure_ascii=False))
+                return 0
+            if args.command == "plan-relocate":
+                print(json.dumps(plan_relocation(root, args), ensure_ascii=False))
                 return 0
             if installing:
                 status, receipt = install(root, args.source_repo, args.revision)
