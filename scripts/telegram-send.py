@@ -84,6 +84,9 @@ def load_telethon():
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if "AI_TOOLKIT_PROJECT_ROOT" in os.environ:
+    from toolkit_project import project_root
+    PROJECT_ROOT = project_root(__file__)
 AUTH_DIR = Path.home() / ".config" / "telegram-snapshot"
 AUTH_PATH = AUTH_DIR / "auth.json"
 

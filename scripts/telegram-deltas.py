@@ -26,6 +26,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from telegram_mirror import read_pair
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if "AI_TOOLKIT_PROJECT_ROOT" in os.environ:
+    from toolkit_project import project_root
+    PROJECT_ROOT = project_root(__file__)
 PROJECT_CONFIG_PATH = PROJECT_ROOT / ".telegram-snapshot.json"
 
 

@@ -196,8 +196,8 @@ def project_exclusions(root):
 
 
 def validate_project_tool(root, state, receipt, path):
-    if not bootstrap.is_tool_source(path) or not path.endswith(".py"):
-        raise Invalid(f"Not a permitted Python tool: {path}")
+    if not bootstrap.is_tool_source(path):
+        raise Invalid(f"Not a permitted tool asset: {path}")
     metadata = state["source_files"].get(path)
     installed = receipt["files"].get(path)
     if (metadata is None or installed is None or metadata.get("path") != bootstrap.destination(path)
@@ -236,7 +236,7 @@ def bind_project(store, args):
     return {"status": status, "root": str(root), "revision": revision}
 
 
-def run_tool(store, args):
+def bound_asset(store, args):
     root = project_root(args.root)
     identity, revision, state = project_identity(root)
     path = binding_path(store, root)
@@ -251,6 +251,20 @@ def run_tool(store, args):
     tool = args.tool if "/" in args.tool else "scripts/" + args.tool
     if tool not in record["allowed"]:
         raise Invalid(f"Tool is outside the local project binding: {tool}")
+    return root, revision, state, tool
+
+
+def asset_path(store, args):
+    root, revision, state, tool = bound_asset(store, args)
+    receipt = bootstrap.verify_tool_generation(store, revision)
+    validate_project_tool(root, state, receipt, tool)
+    return (store / revision / tool).resolve(strict=True)
+
+
+def run_tool(store, args):
+    root, revision, state, tool = bound_asset(store, args)
+    if not tool.endswith(".py"):
+        raise Invalid(f"Not a permitted Python tool: {tool}")
     flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
     generation_fd = os.open(store / revision, flags)
     try:
@@ -321,9 +335,11 @@ def main(argv=None):
     bind = commands.add_parser("bind", help="authorize installed tools for one local project")
     bind.add_argument("--root", type=Path, required=True)
     bind.add_argument("--allow", action="append", required=True)
-    run = commands.add_parser("run", help="run a bound tool")
-    run.add_argument("--root", type=Path)
-    run.add_argument("tool")
+    run = commands.add_parser("run", help="run a bound Python tool")
+    resource = commands.add_parser("path", help="print the verified path of a bound tool asset")
+    for command in (run, resource):
+        command.add_argument("--root", type=Path)
+        command.add_argument("tool")
     run.add_argument("arguments", nargs=argparse.REMAINDER)
     for command in (prepare, check, bind):
         command.add_argument("--revision", required=True)
@@ -335,6 +351,9 @@ def main(argv=None):
         with bootstrap.tool_store(create=installing) as root:
             if args.command == "run":
                 return run_tool(root, args)
+            if args.command == "path":
+                print(asset_path(root, args))
+                return 0
             if args.command == "bind":
                 print(json.dumps(bind_project(root, args), ensure_ascii=False))
                 return 0

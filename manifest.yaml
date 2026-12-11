@@ -67,6 +67,7 @@ universal:
   - rules/model-routing.md  # дефолты и актуальные назначения MODELS
   - skills/delivery-goals/SKILL.md       # цели РП и тимлида, ответственность за выпуск и приемку
   - skills/review/SKILL.md  # независимая проверка: шесть режимов, выбранный исполнитель
+  - scripts/toolkit_project.py        # проектный корень для локально установленных инструментов
   - scripts/codex-sandbox.py           # запуск codex exec в песочнице bwrap: видит только объект работы (для review и implement)
   - skills/web-research/SKILL.md        # веб-исследование с проверкой источников
   - skills/md-pdf/SKILL.md              # рендер markdown в PDF (для чтения и рассылки)
