@@ -80,5 +80,47 @@ class ExternalContextTests(unittest.TestCase):
         self.assertEqual(fixture.snapshot(self.client.root), before)
 
 
+    def test_bootstrap_can_install_documents_without_tool_copies(self):
+        target = self.client.base / "new-client"
+        target.mkdir()
+        harness = """
+import importlib.util
+import sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('bootstrap_test', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+bundle = Path(sys.argv[2])
+def loader(args):
+    def read(rel, max_bytes=None):
+        data = (bundle / rel).read_bytes()
+        if max_bytes is not None and len(data) > max_bytes:
+            raise ValueError('oversize fixture')
+        return data
+    return read, {'kind': 'https', 'base': args.source_base,
+                  'commit_sha': args.source_base.rsplit('/',1)[1]}
+mod.loader = loader
+sys.exit(mod.main(sys.argv[3:]))
+"""
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", harness, str(fixture.SCRIPT), str(self.client.bundle),
+             "apply", "--root", str(target), "--source-base",
+             "https://raw.githubusercontent.com/example/toolkit/" + self.revision,
+             "--project-id", fixture.PROJECT_ID, "--types", "coding,wiki",
+             "--adapters", "codex", "--external-tools"], text=True, capture_output=True,
+             timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((target / TOOL).exists())
+        self.assertTrue((target / ".AI/rules/wiki.md").is_file())
+        state = json.loads((target / ".AI/canon/canon.state.json").read_text())
+        self.assertEqual(state["tool_placement"]["paths"], [TOOL])
+        checked = subprocess.run(
+            [sys.executable, "-B", str(fixture.SCRIPT), "check", "--root", str(target)],
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
