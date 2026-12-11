@@ -319,6 +319,13 @@ def validate_paths(paths):
                 raise Invalid(f'File/parent collision: {path}')
 
 
+TOOL_GUIDE = (
+    '\n## Локальные инструменты\n\n'
+    'Инструменты канона установлены вне проекта. В инструкциях команду '
+    '`python3 scripts/NAME.py ARGS` выполняй как '
+    '`ai-toolkit run NAME.py -- ARGS` из корня проекта. '
+    'При запуске из другой папки укажи `--root`.\n'
+).encode()
 TOOL_RECEIPT = "receipt.json"
 TOOL_HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
 TOOL_SKILL_CODE = {".py", ".sh", ".bash", ".js", ".mjs"}
@@ -593,8 +600,14 @@ def package(args, root):
     templates = {name: package_file('templates/ai/' + name) for name in TEMPLATES}
     config = {'schema_version': VERSION, 'layout_version': LAYOUT, 'project_id': project_id,
               'project_type': types, 'adapters': adapters}
-    catalogue = '\n'.join(f'- [{destination(p)}]({destination(p)[4:]})' for p in selected if not p.startswith('scripts/'))
+    external = {p for p in selected if is_tool_source(p)} if getattr(args, 'external_tools', False) else set()
+    catalogue = '\n'.join(f'- [{destination(p)}]({destination(p)[4:]})'
+                          for p in selected if not p.startswith('scripts/') and p not in external)
     start = templates['START.md'].decode().replace('{{CATALOG}}', catalogue).encode()
+    if external:
+        if not re.fullmatch(r'[0-9a-f]{40}', str(origin.get('commit_sha'))):
+            raise Invalid('External tools require a pinned bootstrap source')
+        start += TOOL_GUIDE
     policy = json.loads(templates['context-policy.json'])
     if not isinstance(policy, dict):
         raise Invalid('Context policy must be an object')
@@ -607,8 +620,17 @@ def package(args, root):
                                           'templates': {k: sha(v) for k, v in templates.items()}}))
     state = {'schema_version': VERSION, 'layout_version': LAYOUT, 'project_id': project_id,
              'source': origin, 'source_files': canonical, 'context': ctx}
+    if external:
+        state['tool_placement'] = {
+            'schema_version': 1, 'revision': origin['commit_sha'],
+            'manifest_sha256': origin['manifest_sha256'], 'paths': sorted(external),
+        }
+        external_tool_sources(state)
+        for path in external:
+            if descriptor(root, destination(path), hash_file=False) is not None:
+                raise Invalid(f'Legacy tool copy still present: {destination(path)}')
     intent = {**config, 'local_only': [], 'skip_sync': [], 'overrides': []}
-    files = {destination(p): data for p, data in sources.items()}
+    files = {destination(p): data for p, data in sources.items() if p not in external}
     files.update({PROJECT: encoded(config), '.AI/project.md': templates['project.md'],
                   '.AI/START.md': start, '.AI/memory/MEMORY.md': templates['MEMORY.md'],
                   POLICY: encoded(policy), INTENT: encoded(intent), **outputs})
@@ -625,7 +647,8 @@ def package(args, root):
             raise Invalid('Existing .AI is not the same bootstrap; migration/sync required')
         check(root)
         # Never reclassify local source edits as a new upstream base.
-        if any(sha(read_file(root, destination(p))) != v['sha256'] for p, v in canonical.items()):
+        if any(sha(read_file(root, destination(p))) != v['sha256']
+               for p, v in canonical.items() if p not in external):
             raise Invalid('Local source changed; refusing bootstrap over it')
         return [], state
     for rel in ('.claude', '.agents', 'AGENTS.md', 'CLAUDE.md', TXN):
@@ -935,6 +958,10 @@ def validate_future(root, journal):
 
     state = json.loads(future_bytes(STATE))
     validate_state(state, json.loads(future_bytes(PROJECT)))
+    for path in external_tool_sources(state):
+        target = destination(path)
+        if target in pending or descriptor(root, target, hash_file=False) is not None:
+            raise Invalid(f'Bootstrap would install an external tool inside the project: {path}')
     policy = json.loads(future_bytes(POLICY))
     if not isinstance(policy, dict) or policy.get('schema_version', 1) != 1:
         raise Invalid('Unknown future context policy version')
@@ -1020,6 +1047,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=('plan', 'apply', 'build', 'check', 'recover'))
     parser.add_argument('--root', required=True, type=Path)
+    parser.add_argument('--external-tools', action='store_true',
+                        help='use a prepared pinned local tool generation')
     source = parser.add_mutually_exclusive_group()
     source.add_argument('--bundle', type=Path)
     source.add_argument('--source-base')

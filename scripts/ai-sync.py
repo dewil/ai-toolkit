@@ -284,7 +284,7 @@ def proposal(args, root):
     start = (text.replace('{{CATALOG}}', catalogue) if '{{CATALOG}}' in text else text + '\n' + catalogue + '\n').encode()
     if new_placement:
         state['tool_placement'] = new_placement
-        start += TOOL_GUIDE
+        start += ab.TOOL_GUIDE
     outputs, ctx = ab.context(config, effective, start, ab.json_file(root, ab.POLICY))
     canonical = {p: {'sha256': ab.sha(v), 'blob_sha': ab.blob(v)} for p, v in upstream.items()}
     origin['manifest_sha256'] = ab.sha(raw)
@@ -567,13 +567,7 @@ def finish(root, journal, replay=False):
 
 
 RELOCATION = 'ai-toolkit-relocation'
-TOOL_GUIDE = (
-    '\n## Локальные инструменты\n\n'
-    'Инструменты канона установлены вне проекта. В инструкциях команду '
-    '`python3 scripts/NAME.py ARGS` выполняй как '
-    '`ai-toolkit run NAME.py -- ARGS` из корня проекта. '
-    'При запуске из другой папки укажи `--root`.\n'
-).encode()
+
 
 
 def relocation_proposal(root):
@@ -622,7 +616,7 @@ def relocation_proposal(root):
             for path in paths if path.startswith('skills/')
         }
         next_start = b''.join(line for line in start.splitlines(keepends=True)
-                              if line.rstrip(b'\r\n') not in removed_links) + TOOL_GUIDE
+                              if line.rstrip(b'\r\n') not in removed_links) + ab.TOOL_GUIDE
         sources = {p: ab.read_file(root, ab.destination(p))
                    for p in set(files) | set(state.get('local_files', []))}
         outputs, context = ab.context(config, sources, next_start, ab.json_file(root, ab.POLICY))
