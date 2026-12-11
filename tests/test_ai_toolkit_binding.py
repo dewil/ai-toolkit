@@ -1,0 +1,138 @@
+"""Contract checks based on independent Stage B scenarios."""
+
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+CLI = Path(__file__).resolve().parents[1] / "scripts" / "ai-toolkit.py"
+ID = "781efda5-61ff-41a6-8a4c-a2e1cd826848"
+TOOL = """import json, os, sys
+from pathlib import Path
+from helper import value
+print(json.dumps([value, os.environ["AI_TOOLKIT_PROJECT_ROOT"], str(Path.cwd()),
+                  sys.argv[1:], sys.stdin.read()]))
+sys.stderr.write("synthetic-stderr\\n")
+sys.exit(17)
+"""
+
+
+class BindingTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.addCleanup(self.unlock, temp.name)
+        self.base = Path(temp.name)
+        self.repo = self.base / "repo"
+        self.repo.mkdir()
+        (self.repo / "scripts").mkdir()
+        self.home = self.base / "home"
+        self.home.mkdir()
+        self.data = self.base / "data"
+        self.env = {"PATH": os.environ["PATH"], "HOME": str(self.home),
+                    "XDG_DATA_HOME": str(self.data), "LC_ALL": "C.UTF-8"}
+        self.git("init", "-q")
+        (self.repo / "manifest.yaml").write_text(
+            "universal:\n  - scripts/demo.py\n  - scripts/helper.py\n",
+        )
+        self.old = self.revision("first")
+
+    @staticmethod
+    def unlock(folder):
+        for parent, _, _ in os.walk(folder):
+            os.chmod(parent, 0o700)
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+             "-c", "commit.gpgsign=false", *args],
+            cwd=self.repo, env=self.env, text=True, timeout=8,
+        ).strip()
+
+    def revision(self, value):
+        (self.repo / "scripts" / "demo.py").write_text(TOOL)
+        (self.repo / "scripts" / "helper.py").write_text(f"value = {value!r}\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", value)
+        return self.git("rev-parse", "HEAD")
+
+    def invoke(self, *args, cwd=None, stdin="", extra_env=None):
+        return subprocess.run(
+            [sys.executable, "-B", str(CLI), *args], cwd=cwd or self.base,
+            env={**self.env, **(extra_env or {})}, text=True, input=stdin,
+            capture_output=True, timeout=15,
+        )
+
+    def project(self, name, revision):
+        root = self.base / name
+        record = root / ".AI" / "canon"
+        record.mkdir(parents=True)
+        (root / ".AI" / "project.json").write_text(json.dumps({"project_id": ID}))
+        self.pin(root, revision)
+        return root
+
+    def pin(self, root, revision):
+        path = root / ".AI" / "canon" / "canon.state.json"
+        path.write_text(json.dumps({
+            "project_id": ID, "source": {"commit_sha": revision},
+            "source_files": {
+                "scripts/demo.py": {"path": "scripts/demo.py",
+                                    "sha256": sha256(TOOL.encode()).hexdigest()},
+            },
+        }))
+
+    def install(self, revision):
+        result = self.invoke("install", "--source-repo", str(self.repo), "--revision", revision)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def bind(self, root, revision, tool="scripts/demo.py"):
+        return self.invoke("bind", "--root", str(root), "--revision", revision, "--allow", tool)
+
+    def test_exact_dispatch_and_distinct_physical_roots(self):
+        self.install(self.old)
+        new = self.revision("second")
+        self.install(new)
+        a, b = self.project("alpha", self.old), self.project("beta", new)
+        for root, pin in ((a, self.old), (b, new), (a, self.old)):
+            result = self.bind(root, pin)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        sub = a / "child"
+        sub.mkdir()
+        for argv, here, root, value in (
+            (["run", "demo.py"], sub, a, "first"),
+            (["run", "--root", str(b), "scripts/demo.py"], self.base, b, "second"),
+        ):
+            result = self.invoke(*argv, "--", "a; $b", "--option=two words", cwd=here,
+                                 stdin="exact\n", extra_env={"AI_TOOLKIT_PROJECT_ROOT": "/wrong"})
+            self.assertEqual(result.returncode, 17, result.stderr)
+            self.assertEqual(json.loads(result.stdout),
+                             [value, str(root), str(here), ["a; $b", "--option=two words"], "exact\n"])
+            self.assertEqual(result.stderr, "synthetic-stderr\n")
+        self.assertEqual({p.name for p in a.iterdir()}, {".AI", "child"})
+        self.assertEqual({p.name for p in b.iterdir()}, {".AI"})
+
+    def test_rejects_unbound_selection_and_drift_before_dispatch(self):
+        self.install(self.old)
+        new = self.revision("second")
+        self.install(new)
+        a = self.project("alpha", self.old)
+        for result in (self.bind(a, new), self.bind(a, self.old, "scripts/helper.py")):
+            self.assertEqual(result.returncode, 2)
+            self.assertTrue(result.stderr)
+        self.assertEqual(self.invoke("run", "--root", str(a), "demo.py").returncode, 2)
+        self.assertEqual(self.bind(a, self.old).returncode, 0)
+        denied = self.invoke("run", "--root", str(a), "helper.py")
+        self.assertEqual(denied.returncode, 2)
+        self.assertFalse(denied.stdout)
+        self.pin(a, new)
+        denied = self.invoke("run", "--root", str(a), "demo.py")
+        self.assertEqual(denied.returncode, 2)
+        self.assertFalse(denied.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
