@@ -165,23 +165,6 @@ def project_identity(root):
     return identity, revision, state
 
 
-def binding_path(store, root):
-    return store / "bindings" / (bootstrap.sha(os.fsencode(root)) + ".json")
-
-
-def read_binding(path):
-    if bootstrap.tool_private(path, "file", {0o600}).st_size > bootstrap.MAX_FILE:
-        raise Invalid("Project tool binding is too large")
-    value = json.loads(path.read_bytes(), object_pairs_hook=bootstrap.tool_json_object)
-    if (not isinstance(value, dict) or set(value) != {
-            "schema_version", "root", "project_id", "revision", "allowed", "device", "inode"}
-            or type(value["schema_version"]) is not int or value["schema_version"] != 1
-            or not isinstance(value["allowed"], list)
-            or not all(isinstance(item, str) for item in value["allowed"])):
-        raise Invalid("Invalid local project binding")
-    return value
-
-
 def project_exclusions(root):
     if not os.path.lexists(root / bootstrap.INTENT):
         return set()
@@ -224,11 +207,11 @@ def bind_project(store, args):
     record = {"schema_version": 1, "root": str(root), "project_id": identity,
               "revision": revision, "allowed": sorted(args.allow),
               "device": info.st_dev, "inode": info.st_ino}
-    path = binding_path(store, root)
+    path = bootstrap.tool_binding_path(store, root)
     with install_lock(store):
         path.parent.mkdir(mode=0o700, exist_ok=True)
         bootstrap.tool_private(path.parent, "dir", {0o700})
-        if os.path.lexists(path) and read_binding(path) == record:
+        if os.path.lexists(path) and bootstrap.read_tool_binding(path) == record:
             status = "up-to-date"
         else:
             bootstrap.atomic_bytes(path, bootstrap.encoded(record))
@@ -239,18 +222,8 @@ def bind_project(store, args):
 def bound_asset(store, args):
     root = project_root(args.root)
     identity, revision, state = project_identity(root)
-    path = binding_path(store, root)
-    if not os.path.lexists(path):
-        raise Invalid("Project has no local tool binding; run bind first")
-    bootstrap.tool_private(path.parent, "dir", {0o700})
-    record = read_binding(path)
-    info = root.stat()
-    expected = (str(root), identity, revision, info.st_dev, info.st_ino)
-    if tuple(record[key] for key in ("root", "project_id", "revision", "device", "inode")) != expected:
-        raise Invalid("Local tool binding differs from the project root, ID or revision")
     tool = args.tool if "/" in args.tool else "scripts/" + args.tool
-    if tool not in record["allowed"]:
-        raise Invalid(f"Tool is outside the local project binding: {tool}")
+    bootstrap.require_tool_binding(store, root, identity, revision, (tool,))
     return root, revision, state, tool
 
 

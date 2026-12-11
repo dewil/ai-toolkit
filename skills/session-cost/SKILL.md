@@ -44,6 +44,8 @@ python3 scripts/session-cost.py --project <dir> --all-sessions
 python3 scripts/session-cost.py --json          # машиночитаемо
 ```
 
+При внешнем размещении запускай `ai-toolkit run session-cost.py -- ARGS`. Параметры после `--` остаются прежними.
+
 ## Что знать про цифры (важно для честной сметы)
 
 - **Текущая сессия** определяется по env `CLAUDE_CODE_SESSION_ID` (его ставит Claude Code) - надежно. Без него - свежайшая по mtime, а при **параллельных сессиях** в одном проекте это может оказаться ЧУЖАЯ сессия. Тогда указывай `--session` явно.

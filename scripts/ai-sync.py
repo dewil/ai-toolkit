@@ -567,7 +567,7 @@ def finish(root, journal, replay=False):
 
 
 RELOCATION = 'ai-toolkit-relocation'
-
+RESTORATION = 'ai-toolkit-relocation-rollback'
 
 
 def relocation_proposal(root):
@@ -636,38 +636,73 @@ def relocation_proposal(root):
     return plan
 
 
-def relocation_authority(store, root, plan_hash):
+def relocation_authority(store, root, kind, plan_hash):
     folder = store / 'relocations'
-    path = folder / (ab.sha(os.fsencode(root)) + '.json')
+    path = folder / (ab.sha(os.fsencode(root)) + '-' + kind + '.json')
     info = root.stat()
     expected = {'root': str(root), 'device': info.st_dev, 'inode': info.st_ino,
                 'plan_sha256': plan_hash}
     return path, expected
 
 
+def relocation_record(path):
+    if not os.path.lexists(path):
+        raise Invalid('No local authorization for this relocation or rollback')
+    ab.tool_private(path.parent, 'dir', {0o700})
+    if ab.tool_private(path, 'file', {0o600}).st_size > 4 * ab.MAX_FILE:
+        raise Invalid('Local relocation record exceeds size limit')
+    return json.loads(path.read_bytes(), object_pairs_hook=ab.tool_json_object)
+
+
 def authorize_relocation(store, root, journal):
-    path, expected = relocation_authority(store, root, journal['plan_sha256'])
+    kind = journal['kind']
+    path, expected = relocation_authority(store, root, kind, journal['plan_sha256'])
+    expected.update({'operation_id': journal['operation_id'], 'phase': 'pending'})
+    if kind == RELOCATION:
+        state = ab.load_state(root)
+        paths = [entry['canonical'] for entry in journal['changes']]
+        ab.require_tool_binding(store, root, state['project_id'], state['source']['commit_sha'], paths)
+        backups = {}
+        for step in journal['actions'][-2:]:
+            name = step['path']
+            original = ab.read_file(root, name)
+            if ab.descriptor(root, name) != step['before'] or ab.sha(original) != step['before']['sha256']:
+                raise Invalid(f'Cannot preserve original relocation metadata: {name}')
+            backups[name] = base64.b64encode(original).decode()
+        expected.update({'forward': journal, 'backups': backups})
+    record = ab.encoded(expected)
+    if len(record) > 4 * ab.MAX_FILE:
+        raise Invalid('Local relocation record exceeds size limit')
     path.parent.mkdir(mode=0o700, exist_ok=True)
     ab.tool_private(path.parent, 'dir', {0o700})
+    ab.sync_dir(store)
     if os.path.lexists(path):
         ab.tool_private(path, 'file', {0o600})
-    ab.atomic_bytes(path, ab.encoded(expected))
+    ab.atomic_bytes(path, record)
 
 
-def check_relocation(store, root, journal):
-    unsigned = {k: v for k, v in journal.items() if k != 'plan_sha256'}
+def verify_relocation_record(store, root, journal, kind):
+    unsigned = {k: v for k, v in journal.items() if k not in ('plan_sha256', 'operation_id')}
     plan_hash = journal.get('plan_sha256')
-    if (journal.get('kind') != RELOCATION or journal.get('schema_version') != 1
+    operation_id = journal.get('operation_id')
+    if (journal.get('kind') != kind or journal.get('schema_version') != 1
+            or not re.fullmatch(r'[0-9a-f]{32}', str(operation_id))
             or journal.get('root') != str(root) or journal.get('conflicts') != []
             or plan_hash != digest(unsigned)):
         raise Invalid('Invalid relocation journal')
-    authorization, expected = relocation_authority(store, root, plan_hash)
-    ab.tool_private(authorization.parent, 'dir', {0o700})
-    if not os.path.lexists(authorization):
-        raise Invalid('No local authorization for this relocation')
-    ab.tool_private(authorization, 'file', {0o600})
-    if json.loads(authorization.read_bytes()) != expected:
+    authorization, expected = relocation_authority(store, root, kind, plan_hash)
+    stored = relocation_record(authorization)
+    expected['operation_id'] = operation_id
+    if stored.get('phase') not in ('pending', 'committed') or any(
+            stored.get(k) != v for k, v in expected.items()):
         raise Invalid('Relocation authorization differs from plan or physical root')
+    return stored
+
+
+def verify_forward(store, root, journal):
+    stored = verify_relocation_record(store, root, journal, RELOCATION)
+    if stored['forward'] != journal:
+        raise Invalid('Local relocation record differs from journal')
     actions = journal['actions']
     if (len(actions) < 3 or actions[-2]['path'] != START
             or actions[-1]['path'] != ab.STATE):
@@ -685,35 +720,98 @@ def check_relocation(store, root, journal):
         before = {'kind': 'file', 'sha256': source['sha256'], 'mode': int(source['mode'], 8) & 0o777}
         if action != {'path': ab.destination(path), 'before': before, 'after': None}:
             raise Invalid('Relocation deletion differs from trusted source')
-    ab.external_tool_sources(state)
-    return authorization
+    return stored, ab.external_tool_sources(state)
+
+
+def restoration_recipe(store, root):
+    location, _ = relocation_authority(store, root, RELOCATION, None)
+    forward = relocation_record(location)['forward']
+    receipt, sources = verify_forward(store, root, forward)
+    if receipt['phase'] != 'committed':
+        raise Invalid('No committed local relocation to roll back')
+    data = {ab.destination(path): content for path, content in sources.items()}
+    for name in (START, ab.STATE):
+        data[name] = base64.b64decode(receipt['backups'][name], validate=True)
+    actions = []
+    for step in forward['actions']:
+        name = step['path']
+        if ab.sha(data[name]) != step['before']['sha256']:
+            raise Invalid(f'Cannot restore different bytes: {name}')
+        actions.append({'path': name, 'before': step['after'], 'after': step['before']})
+    plan = {'schema_version': 1, 'kind': RESTORATION, 'root': str(root),
+            'project_id': forward['project_id'], 'forward_operation_id': forward['operation_id'],
+            'changes': [
+                {'path': a['path'], 'class': 'restore'} for a in actions],
+            'conflicts': [], 'actions': actions, 'inputs': forward['inputs']}
+    plan['plan_sha256'] = digest(plan)
+    return plan, data
+
+
+def check_restore_parents(root, actions):
+    for step in actions:
+        parent = str(PurePosixPath(step['path']).parent)
+        if ab.descriptor(root, parent) != {'kind': 'dir'}:
+            raise Invalid(f'Rollback parent directory is missing or unsafe: {parent}')
+
+
+def restoration_proposal(store, root):
+    state = healthy(root)
+    if not ab.external_tool_paths(state):
+        raise Invalid('Project has no external tool placement to roll back')
+    plan, _ = restoration_recipe(store, root)
+    check_restore_parents(root, plan['actions'])
+    for path, desc in plan['inputs'].items():
+        if ab.descriptor(root, path) != desc:
+            raise Invalid(f'Rollback input drift: {path}')
+    for action in plan['actions']:
+        if ab.descriptor(root, action['path']) != action['before']:
+            raise Invalid(f'Rollback requires the original relocated revision and paths: {action["path"]}')
+    return plan
 
 
 def finish_relocation(store, root, journal, replay=False):
-    authorization = check_relocation(store, root, journal)
-    for action in journal['actions']:
+    data = {}
+    kind = journal['kind']
+    if kind == RESTORATION:
+        receipt = verify_relocation_record(store, root, journal, RESTORATION)
+        plan, data = restoration_recipe(store, root)
+        if {k: v for k, v in journal.items() if k != 'operation_id'} != plan:
+            raise Invalid('Rollback plan differs from the original local record')
+        check_restore_parents(root, journal['actions'])
+    else:
+        receipt, sources = verify_forward(store, root, journal)
+        if receipt['phase'] == 'pending':
+            state = json.loads(base64.b64decode(journal['actions'][-1]['data'], validate=True))
+            ab.require_tool_binding(store, root, state['project_id'], state['source']['commit_sha'], sources)
+    actions = journal['actions']
+    committed = receipt['phase'] == 'committed'
+    for action in actions:
         for path, desc in journal['inputs'].items():
             if ab.descriptor(root, path) != desc:
                 raise Invalid(f'Relocation input drift: {path}')
-        for previous in journal['actions']:
-            if ab.descriptor(root, previous['path']) not in (previous['before'], previous['after']):
+        for previous in actions:
+            allowed = (previous['after'],) if committed else (previous['before'], previous['after'])
+            if ab.descriptor(root, previous['path']) not in allowed:
                 raise Invalid(f'Relocation action drift: {previous["path"]}')
         current = ab.descriptor(root, action['path'])
-        if current != action['after'] or (not replay and action['before'] == action['after']):
+        if not committed and (current != action['after'] or (not replay and action['before'] == action['after'])):
+            if data:
+                action = dict(action, data=base64.b64encode(data[action['path']]).decode())
             install_action(root, action)
-    state = ab.load_state(root)
+    _, _, state = metadata(root)
     if ab.current_context(root, state)[1] != state['context']:
-        raise Invalid('Relocated context differs')
+        raise Invalid('Relocation context differs')
+    if not committed:
+        path, _ = relocation_authority(store, root, kind, journal['plan_sha256'])
+        ab.atomic_bytes(path, ab.encoded(dict(receipt, phase='committed')))
     (root / JOURNAL).unlink()
     ab.sync_dir(root / ab.TXN)
-    authorization.unlink()
-    ab.sync_dir(authorization.parent)
-
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('plan', 'apply', 'check', 'recover', 'relocate-plan', 'relocate'))
+    parser.add_argument('command', choices=('plan', 'apply', 'check', 'recover', 'relocate-plan', 'relocate',
+                                            'rollback-relocate-plan', 'rollback-relocate'))
     parser.add_argument('--root', required=True, type=Path)
     source = parser.add_mutually_exclusive_group()
     source.add_argument('--bundle', type=Path)
@@ -729,22 +827,29 @@ def main(argv=None):
         if args.root.is_symlink() or not root.is_dir():
             raise Invalid('Use an existing actual client root')
         refuse_other(root)
-        if args.command == 'relocate-plan':
-            p = relocation_proposal(root)
+        if args.command in ('relocate-plan', 'rollback-relocate-plan'):
+            with reader(root):
+                if args.command == 'relocate-plan':
+                    p = relocation_proposal(root)
+                else:
+                    with ab.tool_store() as store:
+                        p = restoration_proposal(store, root)
             print(json.dumps({'status': 'planned', 'applicable': not p['conflicts'],
                               'plan_sha256': p['plan_sha256'], 'changes': p['changes'],
                               'conflicts': p['conflicts']}, ensure_ascii=False))
-        elif args.command == 'relocate':
+        elif args.command in ('relocate', 'rollback-relocate'):
             if not re.fullmatch('[0-9a-f]{64}', str(args.expect_plan)):
                 raise Invalid('--expect-plan SHA256 is required')
+            restoring = args.command == 'rollback-relocate'
             with ab.writer(root), ab.tool_store() as store:
-                p = relocation_proposal(root)
+                p = restoration_proposal(store, root) if restoring else relocation_proposal(root)
                 if p['conflicts'] or p['plan_sha256'] != args.expect_plan:
                     raise Invalid('Stale or conflicting relocation plan')
-                authorize_relocation(store, root, p)
-                ab.atomic_bytes(root / JOURNAL, ab.encoded(p))
-                finish_relocation(store, root, p)
-            print(json.dumps({'status': 'relocated'}))
+                journal = dict(p, operation_id=uuid.uuid4().hex)
+                authorize_relocation(store, root, journal)
+                ab.atomic_bytes(root / JOURNAL, ab.encoded(journal))
+                finish_relocation(store, root, journal)
+            print(json.dumps({'status': 'restored' if restoring else 'relocated'}))
         elif args.command == 'plan':
             p = proposal(args, root)
             print(json.dumps({'status': 'planned' if p['actions'] else 'up-to-date', 'applicable': not p['conflicts'],
@@ -774,7 +879,7 @@ def main(argv=None):
                     healthy(root)
                 else:
                     journal = ab.json_file(root, JOURNAL)
-                    if journal.get('kind') == RELOCATION:
+                    if journal.get('kind') in (RELOCATION, RESTORATION):
                         with ab.tool_store() as store:
                             finish_relocation(store, root, journal, replay=True)
                     else:

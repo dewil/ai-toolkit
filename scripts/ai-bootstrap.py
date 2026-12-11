@@ -324,7 +324,8 @@ TOOL_GUIDE = (
     'Инструменты канона установлены вне проекта. В инструкциях команду '
     '`python3 scripts/NAME.py ARGS` выполняй как '
     '`ai-toolkit run NAME.py -- ARGS` из корня проекта. '
-    'При запуске из другой папки укажи `--root`.\n'
+    'При запуске из другой папки укажи `ai-toolkit run --root PROJECT NAME.py -- ARGS`. '
+    'Для пути к каноническому ресурсу используй `ai-toolkit path scripts/NAME`.\n'
 ).encode()
 TOOL_RECEIPT = "receipt.json"
 TOOL_HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -400,6 +401,39 @@ def tool_json_object(pairs):
             raise Invalid("Duplicate key in tool receipt")
         data[key] = value
     return data
+
+
+def tool_binding_path(store, root):
+    return store / "bindings" / (sha(os.fsencode(root)) + ".json")
+
+
+def read_tool_binding(path):
+    if tool_private(path, "file", {0o600}).st_size > MAX_FILE:
+        raise Invalid("Project tool binding is too large")
+    value = json.loads(path.read_bytes(), object_pairs_hook=tool_json_object)
+    if (not isinstance(value, dict) or set(value) != {
+            "schema_version", "root", "project_id", "revision", "allowed", "device", "inode"}
+            or type(value["schema_version"]) is not int or value["schema_version"] != 1
+            or not isinstance(value["allowed"], list)
+            or not all(isinstance(item, str) for item in value["allowed"])):
+        raise Invalid("Invalid local project binding")
+    return value
+
+
+def require_tool_binding(store, root, identity, revision, paths):
+    physical_root = root.resolve(strict=True)
+    path = tool_binding_path(store, physical_root)
+    if not os.path.lexists(path):
+        raise Invalid("Project has no local tool binding; run bind first")
+    tool_private(path.parent, "dir", {0o700})
+    record = read_tool_binding(path)
+    info = physical_root.stat()
+    expected = (str(physical_root), identity, revision, info.st_dev, info.st_ino)
+    if tuple(record[key] for key in ("root", "project_id", "revision", "device", "inode")) != expected:
+        raise Invalid("Local tool binding differs from the project root, ID or revision")
+    missing = sorted(set(paths) - set(record["allowed"]))
+    if missing:
+        raise Invalid("Missing from local tool binding: " + ", ".join(missing))
 
 
 def tool_walk_error(error):

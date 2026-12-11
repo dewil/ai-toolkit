@@ -16,19 +16,28 @@ TOOL = "scripts/helper.py"
 
 CRASH = """
 import importlib.util
+import json
 import os
 import sys
 from pathlib import Path
-spec = importlib.util.spec_from_file_location('test_ai_sync', sys.argv[1])
+spec = importlib.util.spec_from_file_location('test_ai_sync', sys.argv[2])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
-before = mod.install_action
-def stop_after_delete(root, a):
-    before(root, a)
-    if a['after'] is None:
+point = sys.argv[1]
+apply_step = mod.install_action
+write_record = mod.ab.atomic_bytes
+def stop_after_action(root, action):
+    apply_step(root, action)
+    if action['path'] == point:
         os._exit(79)
-mod.install_action = stop_after_delete
-sys.exit(mod.main(sys.argv[2:]))
+def stop_after_receipt(path, data, *args):
+    write_record(path, data, *args)
+    if point == 'receipt' and path.parent.name == 'relocations':
+        if json.loads(data).get('phase') == 'committed':
+            os._exit(79)
+mod.install_action = stop_after_action
+mod.ab.atomic_bytes = stop_after_receipt
+sys.exit(mod.main(sys.argv[3:]))
 """
 
 
@@ -67,10 +76,20 @@ class ToolRelocationTests(unittest.TestCase):
         self.state.pop("tool_placement")
         self.install.path.write_text(json.dumps(self.state))
 
-    def invoke(self, verb, *extra, crash=False, env=None):
+        self.bind(TOOL)
+
+    def bind(self, *tools):
+        command = [sys.executable, "-B", str(external.CLI), "bind", "--root",
+                   str(self.root), "--revision", self.state["source"]["commit_sha"]]
+        for tool in tools:
+            command.extend(("--allow", tool))
+        r = subprocess.run(command, text=True, capture_output=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def invoke(self, verb, *extra, crash_at=None, env=None):
         cmd = [sys.executable, "-B"]
-        if crash:
-            cmd += ["-c", CRASH]
+        if crash_at is not None:
+            cmd += ["-c", CRASH, crash_at]
         cmd += [str(SYNC), verb, "--root", str(self.root), *extra]
         return subprocess.run(cmd, text=True, capture_output=True, timeout=20, env=env)
 
@@ -118,7 +137,7 @@ class ToolRelocationTests(unittest.TestCase):
 
     def test_crash_recover_requires_authorized_local_host(self):
         plan = self.plan()
-        r = self.invoke("relocate", "--expect-plan", plan["plan_sha256"], crash=True)
+        r = self.invoke("relocate", "--expect-plan", plan["plan_sha256"], crash_at=TOOL)
         self.assertEqual(r.returncode, 79, r.stderr)
         self.assertFalse(self.copy.exists())
         self.assertTrue(self.journal.is_file())
@@ -132,6 +151,129 @@ class ToolRelocationTests(unittest.TestCase):
         self.assertEqual(recovered.returncode, 0, recovered.stderr)
         self.assert_relocated()
 
+
+    def test_activation_refuses_incomplete_binding_before_any_project_write(self):
+        plan = self.plan()
+        binding, = (self.install.client.base / "local/ai-toolkit/tools/bindings").glob("*.json")
+        record = json.loads(binding.read_bytes())
+        record["allowed"] = []
+        binding.write_text(json.dumps(record))
+        before = fixture.snapshot(self.root)
+        denied = self.invoke("relocate", "--expect-plan", plan["plan_sha256"])
+        self.assertEqual(denied.returncode, 2, denied.stderr)
+        self.assertIn("binding", denied.stderr)
+        self.assertIn(TOOL, denied.stderr)
+        self.assertEqual(fixture.snapshot(self.root), before)
+        self.bind(TOOL)
+        applied = self.invoke("relocate", "--expect-plan", plan["plan_sha256"])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assert_relocated()
+
+    def test_exact_rollback_restores_preimages_and_recovers_interrupted_write(self):
+        state_before = self.install.path.read_bytes()
+        start = self.root / ".AI/START.md"
+        start_before = start.read_bytes()
+        mode_before = self.copy.stat().st_mode
+        plan = self.plan()
+        applied = self.invoke("relocate", "--expect-plan", plan["plan_sha256"])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assert_relocated()
+        moved = fixture.snapshot(self.root)
+        planned = self.invoke("rollback-relocate-plan")
+        self.assertEqual(planned.returncode, 0, planned.stderr)
+        self.assertEqual(fixture.snapshot(self.root), moved)
+        sha = json.loads(planned.stdout)["plan_sha256"]
+        self.assertEqual(self.invoke("rollback-relocate", "--expect-plan", "0" * 64).returncode, 2)
+        self.assertEqual(fixture.snapshot(self.root), moved)
+        self.copy.write_bytes(b"locally restored outside the migration")
+        collision = fixture.snapshot(self.root)
+        self.assertEqual(self.invoke("rollback-relocate", "--expect-plan", sha).returncode, 2)
+        self.assertEqual(fixture.snapshot(self.root), collision)
+        self.copy.unlink()
+        interrupted = self.invoke("rollback-relocate", "--expect-plan", sha, crash_at=TOOL)
+        self.assertEqual(interrupted.returncode, 79, interrupted.stderr)
+        self.assertTrue(self.journal.is_file())
+        self.assertEqual(self.copy.read_bytes(), self.install.original)
+        self.assertIn("tool_placement", json.loads(self.install.path.read_bytes()))
+        self.assertNotEqual(start.read_bytes(), start_before)
+        partial = fixture.snapshot(self.root)
+        env = dict(os.environ, XDG_DATA_HOME=str(self.install.client.base / "other-host"))
+        self.assertEqual(self.invoke("recover", env=env).returncode, 2)
+        self.assertEqual(fixture.snapshot(self.root), partial)
+        recovered = self.invoke("recover")
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(self.install.path.read_bytes(), state_before)
+        self.assertEqual(start.read_bytes(), start_before)
+        self.assertEqual(self.copy.stat().st_mode, mode_before)
+        self.assertEqual(self.invoke("check").returncode, 0)
+        self.assertEqual(self.invoke("rollback-relocate-plan").returncode, 2)
+
+    def test_old_local_journal_cannot_repeat_either_completed_operation(self):
+        plan = self.plan()
+        self.assertEqual(self.invoke("relocate", "--expect-plan", plan["plan_sha256"],
+                                     crash_at=".AI/canon/canon.state.json").returncode, 79)
+        old_forward = self.journal.read_bytes()
+        self.assertEqual(self.invoke("recover").returncode, 0)
+        back = self.invoke("rollback-relocate-plan")
+        self.assertEqual(back.returncode, 0, back.stderr)
+        sha = json.loads(back.stdout)["plan_sha256"]
+        self.assertEqual(self.invoke("rollback-relocate", "--expect-plan", sha,
+                                     crash_at=".AI/canon/canon.state.json").returncode, 79)
+        old_rollback = self.journal.read_bytes()
+        self.assertEqual(self.invoke("recover").returncode, 0)
+        self.journal.write_bytes(old_forward)
+        before = fixture.snapshot(self.root)
+        denied = self.invoke("recover")
+        self.assertEqual(denied.returncode, 2, denied.stderr)
+        self.assertEqual(fixture.snapshot(self.root), before)
+        self.journal.unlink()
+        forward = self.plan()
+        self.assertEqual(self.invoke("relocate", "--expect-plan", forward["plan_sha256"]).returncode, 0)
+        self.journal.write_bytes(old_rollback)
+        before = fixture.snapshot(self.root)
+        denied = self.invoke("recover")
+        self.assertEqual(denied.returncode, 2, denied.stderr)
+        self.assertEqual(fixture.snapshot(self.root), before)
+
+    def test_recover_after_durable_commit_cleans_only_the_journal(self):
+        plan = self.plan()
+        moved = self.invoke("relocate", "--expect-plan", plan["plan_sha256"], crash_at="receipt")
+        self.assertEqual(moved.returncode, 79, moved.stderr)
+        self.assertTrue(self.journal.is_file())
+        self.assertFalse(self.copy.exists())
+        frozen = {key: value for key, value in fixture.snapshot(self.root).items()
+                  if key != ".ai-bootstrap/sync.json"}
+        recovered = self.invoke("recover")
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(fixture.snapshot(self.root), frozen)
+        back = self.invoke("rollback-relocate-plan")
+        self.assertEqual(back.returncode, 0, back.stderr)
+        reverted = self.invoke("rollback-relocate", "--expect-plan",
+                               json.loads(back.stdout)["plan_sha256"], crash_at="receipt")
+        self.assertEqual(reverted.returncode, 79, reverted.stderr)
+        self.assertEqual(self.copy.read_bytes(), self.install.original)
+        frozen = {key: value for key, value in fixture.snapshot(self.root).items()
+                  if key != ".ai-bootstrap/sync.json"}
+        recovered = self.invoke("recover")
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(fixture.snapshot(self.root), frozen)
+
+    def test_rollback_refuses_missing_previous_directory_before_writing(self):
+        plan = self.plan()
+        moved = self.invoke("relocate", "--expect-plan", plan["plan_sha256"])
+        self.assertEqual(moved.returncode, 0, moved.stderr)
+        back = self.invoke("rollback-relocate-plan")
+        self.assertEqual(back.returncode, 0, back.stderr)
+        self.copy.parent.rmdir()
+        before = fixture.snapshot(self.root)
+        denied = self.invoke("rollback-relocate", "--expect-plan",
+                             json.loads(back.stdout)["plan_sha256"])
+        self.assertEqual(denied.returncode, 2, denied.stderr)
+        self.assertIn("Rollback parent directory", denied.stderr)
+        self.assertEqual(fixture.snapshot(self.root), before)
 
     def test_following_sync_keeps_external_paths_and_updates_pin(self):
         plan = self.plan()
@@ -172,6 +314,9 @@ class ToolRelocationTests(unittest.TestCase):
         self.assertEqual(state["tool_placement"]["paths"], [TOOL])
         self.assertIn("Updated wiki rule", (self.root / ".AI/rules/wiki.md").read_text())
         self.assertEqual(self.invoke("check").returncode, 0)
+        updated = fixture.snapshot(self.root)
+        self.assertEqual(self.invoke("rollback-relocate-plan").returncode, 2)
+        self.assertEqual(fixture.snapshot(self.root), updated)
 
 
 if __name__ == "__main__":
