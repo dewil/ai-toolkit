@@ -5,7 +5,7 @@ description: "Собрать .xlsx из CSV/TSV - таблица в Excel, не�
 
 # csv-xlsx
 
-Сборка .xlsx из CSV/TSV без зависимостей: zip + SpreadsheetML руками, как md-docx. Скрипт-эталон - `scripts/csv-xlsx.py` (top-level папка `scripts/` в корне проекта). Не нужен openpyxl - канонические скрипты stdlib-only.
+Сборка .xlsx из CSV/TSV без зависимостей: zip + SpreadsheetML руками, как md-docx. Скрипт-эталон - `scripts/csv-xlsx.py` (в корне проекта при обычной установке, в закреплённом комплекте при внешней). Не нужен openpyxl - канонические скрипты stdlib-only.
 
 ## Когда применять
 
@@ -54,7 +54,7 @@ python3 scripts/csv-xlsx.py сырье.csv --no-header          # первая �
 
 ## Связанные файлы
 
-- `scripts/csv-xlsx.py` в корне проекта - эталонный скрипт.
+- При внешнем размещении запускай `ai-toolkit run csv-xlsx.py -- ARGS`.
 - Скиллы-соседи по документам: `md-docx` (Word), `md-pdf` (PDF), `md-pptx` (презентации).
 - `rules/document-metadata.md` - свойства генерируемых документов.
 

@@ -83,7 +83,7 @@ Reader сверяет только локальный SHA256 безопасны�
 
 ## Чтение и информирование
 
-`python3 scripts/task-overview.py --root /path/to/client [--root /path/to/other] [--json]` дает один производный снимок без Control. API для встраивания: `read_snapshot(roots, *, now=None)`. Читаются только `.AI/project.json` и непосредственные Markdown-файлы backlog/done; evidence читается лишь для заявленных хешей. Реестр, сообщения, память, настройки и subprocess не используются.
+`python3 scripts/task-overview.py --root /path/to/client [--root /path/to/other] [--json]` дает один производный снимок без Control. При внешнем размещении запускай `ai-toolkit run task-overview.py -- --root /path/to/client --json`. API для встраивания: `read_snapshot(roots, *, now=None)`. Читаются только `.AI/project.json` и непосредственные Markdown-файлы backlog/done; evidence читается лишь для заявленных хешей. Реестр, сообщения, память, настройки и subprocess не используются.
 
 Пределы: 64 корня, 2000 файлов на корень, 1MiB на файл, 32 evidence-файла на задачу, 1MiB на evidence-файл и 32MiB совокупного чтения. Диагностика сохраняет здоровые источники и дает coverage=partial/exit3; чистый снимок — complete/exit0; неверные аргументы — exit2. Дубли ID, неизвестный формат, битые данные и несогласованность каталога/статуса видны явно. Старые задачи остаются диагностическими строками.
 

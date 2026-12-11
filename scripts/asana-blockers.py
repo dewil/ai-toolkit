@@ -77,6 +77,7 @@ from datetime import timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
+
 # Сборка python.org на macOS не видит системные CA - без certifi любой https
 # падает с CERTIFICATE_VERIFY_FAILED. Опциональность - как в asana-comments.py.
 try:
@@ -89,6 +90,10 @@ API = "https://app.asana.com/api/1.0"
 DEFAULT_AUTH = Path.home() / ".config" / "asana" / "auth.json"
 # Конфиг лежит в корне проекта, скрипт - в scripts/ под ним.
 DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / ".asana-blockers.json"
+if "AI_TOOLKIT_PROJECT_ROOT" in os.environ:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from toolkit_project import project_root
+    DEFAULT_CONFIG = project_root(__file__) / ".asana-blockers.json"
 
 # Маркеры видны заказчику: Asana показывает описание как есть, HTML-комментарии
 # в нем не прячутся, а читаются служебным мусором. Поэтому границы блока -

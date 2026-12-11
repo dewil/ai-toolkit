@@ -319,6 +319,182 @@ def validate_paths(paths):
                 raise Invalid(f'File/parent collision: {path}')
 
 
+TOOL_GUIDE = (
+    '\n## Локальные инструменты\n\n'
+    'Инструменты канона установлены вне проекта. В инструкциях команду '
+    '`python3 scripts/NAME.py ARGS` выполняй как '
+    '`ai-toolkit run NAME.py -- ARGS` из корня проекта. '
+    'При запуске из другой папки укажи `ai-toolkit run --root PROJECT NAME.py -- ARGS`. '
+    'Для пути к каноническому ресурсу используй `ai-toolkit path scripts/NAME`.\n'
+).encode()
+TOOL_RECEIPT = "receipt.json"
+TOOL_HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
+TOOL_SKILL_CODE = {".py", ".sh", ".bash", ".js", ".mjs"}
+
+def is_tool_source(path):
+    safe_relative(path)
+    return path.startswith("scripts/") or (
+        path.startswith("skills/") and PurePosixPath(path).suffix in TOOL_SKILL_CODE
+    )
+
+
+def tool_store_has_marker(directory):
+    for marker in (".obsidian", ".stfolder", ".git", ".AI/project.json"):
+        try:
+            os.stat(marker, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
+@contextlib.contextmanager
+def tool_store(create=False):
+    value = os.environ.get("XDG_DATA_HOME")
+    data_home = Path(value) if value else Path.home() / ".local" / "share"
+    root = data_home / "ai-toolkit" / "tools"
+    if not root.is_absolute() or ".." in root.parts:
+        raise Invalid("The local tool store needs an absolute, normalized path")
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    directory = os.open("/", flags)
+    try:
+        for component in root.parts[1:]:
+            if tool_store_has_marker(directory):
+                raise Invalid("The local tool store must be outside project and sync trees")
+            try:
+                child = os.open(component, flags, dir_fd=directory)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(component, 0o700, dir_fd=directory)
+                except FileExistsError:
+                    pass
+                child = os.open(component, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+            if os.fstat(directory).st_uid not in (0, os.getuid()):
+                raise Invalid("Unsafe owner in the tool store path")
+        info = os.fstat(directory)
+        if tool_store_has_marker(directory) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise Invalid("The local tool store must be a private directory outside the vault")
+        # A directory handle holds the destination even if a path component is
+        # renamed after preflight. This first adapter is Linux-only.
+        yield Path(f"/proc/self/fd/{directory}")
+    finally:
+        os.close(directory)
+
+
+def tool_private(path, kind, modes):
+    info = path.lstat()
+    matches = stat.S_ISDIR(info.st_mode) if kind == "dir" else stat.S_ISREG(info.st_mode)
+    if (not matches or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) not in modes
+            or kind == "file" and info.st_nlink != 1):
+        raise Invalid(f"Unsafe tool store {kind}: {path.name}")
+    return info
+
+
+def tool_json_object(pairs):
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise Invalid("Duplicate key in tool receipt")
+        data[key] = value
+    return data
+
+
+def tool_binding_path(store, root):
+    return store / "bindings" / (sha(os.fsencode(root)) + ".json")
+
+
+def read_tool_binding(path):
+    if tool_private(path, "file", {0o600}).st_size > MAX_FILE:
+        raise Invalid("Project tool binding is too large")
+    value = json.loads(path.read_bytes(), object_pairs_hook=tool_json_object)
+    if (not isinstance(value, dict) or set(value) != {
+            "schema_version", "root", "project_id", "revision", "allowed", "device", "inode"}
+            or type(value["schema_version"]) is not int or value["schema_version"] != 1
+            or not isinstance(value["allowed"], list)
+            or not all(isinstance(item, str) for item in value["allowed"])):
+        raise Invalid("Invalid local project binding")
+    return value
+
+
+def require_tool_binding(store, root, identity, revision, paths):
+    physical_root = root.resolve(strict=True)
+    path = tool_binding_path(store, physical_root)
+    if not os.path.lexists(path):
+        raise Invalid("Project has no local tool binding; run bind first")
+    tool_private(path.parent, "dir", {0o700})
+    record = read_tool_binding(path)
+    info = physical_root.stat()
+    expected = (str(physical_root), identity, revision, info.st_dev, info.st_ino)
+    if tuple(record[key] for key in ("root", "project_id", "revision", "device", "inode")) != expected:
+        raise Invalid("Local tool binding differs from the project root, ID or revision")
+    missing = sorted(set(paths) - set(record["allowed"]))
+    if missing:
+        raise Invalid("Missing from local tool binding: " + ", ".join(missing))
+
+
+def tool_walk_error(error):
+    raise error
+
+
+def verify_tool_generation(root, revision, generation=None):
+    if generation is None:
+        generation = root / revision
+        tool_private(generation, "dir", {0o500})
+    index = generation / TOOL_RECEIPT
+    if tool_private(index, "file", {0o400}).st_size > MAX_FILE:
+        raise Invalid("Tool receipt is too large")
+    receipt = json.loads(index.read_bytes(), object_pairs_hook=tool_json_object)
+    if (not isinstance(receipt, dict) or set(receipt) != {
+            "schema_version", "revision", "manifest_sha256", "files"}
+            or type(receipt["schema_version"]) is not int or receipt["schema_version"] != 1
+            or receipt["revision"] != revision
+            or not TOOL_HEX_DIGEST.fullmatch(str(receipt["manifest_sha256"]))):
+        raise Invalid("Invalid tool receipt")
+    files = receipt["files"]
+    if not isinstance(files, dict) or not files:
+        raise Invalid("Invalid tool file index")
+    validate_paths(files)
+    expected_dirs = set()
+    for path, entry in files.items():
+        if (not is_tool_source(path) or not isinstance(entry, dict) or set(entry) != {"sha256", "mode"}
+                or not TOOL_HEX_DIGEST.fullmatch(str(entry["sha256"]))
+                or entry["mode"] not in (0o400, 0o500)):
+            raise Invalid("Invalid indexed tool")
+        expected_dirs.update(p.as_posix() for p in PurePosixPath(path).parents if p.parts)
+    found = set()
+    total = 0
+    for where, dirs, names in os.walk(generation, followlinks=False, onerror=tool_walk_error):
+        folder = Path(where)
+        for name in dirs:
+            child = folder / name
+            if child.relative_to(generation).as_posix() not in expected_dirs:
+                raise Invalid("Unexpected directory in tool generation")
+            tool_private(child, "dir", {0o500})
+        for name in names:
+            child = folder / name
+            path = child.relative_to(generation).as_posix()
+            if path == TOOL_RECEIPT:
+                continue
+            entry = files.get(path)
+            if entry is None:
+                raise Invalid("Unexpected file in tool generation")
+            info = tool_private(child, "file", {entry["mode"]})
+            total += info.st_size
+            if info.st_size > MAX_FILE or total > MAX_PACKAGE:
+                raise Invalid("Installed tool package is too large")
+            if sha(child.read_bytes()) != entry["sha256"]:
+                raise Invalid(f"Installed tool hash mismatch: {path}")
+            found.add(path)
+    if found != set(files):
+        raise Invalid("Incomplete tool generation")
+    return receipt
+
+
+
 def context(config, sources, start, policy):
     mandatory = policy.get('mandatory')
     limit = policy.get('max_bytes')
@@ -458,8 +634,14 @@ def package(args, root):
     templates = {name: package_file('templates/ai/' + name) for name in TEMPLATES}
     config = {'schema_version': VERSION, 'layout_version': LAYOUT, 'project_id': project_id,
               'project_type': types, 'adapters': adapters}
-    catalogue = '\n'.join(f'- [{destination(p)}]({destination(p)[4:]})' for p in selected if not p.startswith('scripts/'))
+    external = {p for p in selected if is_tool_source(p)} if getattr(args, 'external_tools', False) else set()
+    catalogue = '\n'.join(f'- [{destination(p)}]({destination(p)[4:]})'
+                          for p in selected if not p.startswith('scripts/') and p not in external)
     start = templates['START.md'].decode().replace('{{CATALOG}}', catalogue).encode()
+    if external:
+        if not re.fullmatch(r'[0-9a-f]{40}', str(origin.get('commit_sha'))):
+            raise Invalid('External tools require a pinned bootstrap source')
+        start += TOOL_GUIDE
     policy = json.loads(templates['context-policy.json'])
     if not isinstance(policy, dict):
         raise Invalid('Context policy must be an object')
@@ -472,8 +654,17 @@ def package(args, root):
                                           'templates': {k: sha(v) for k, v in templates.items()}}))
     state = {'schema_version': VERSION, 'layout_version': LAYOUT, 'project_id': project_id,
              'source': origin, 'source_files': canonical, 'context': ctx}
+    if external:
+        state['tool_placement'] = {
+            'schema_version': 1, 'revision': origin['commit_sha'],
+            'manifest_sha256': origin['manifest_sha256'], 'paths': sorted(external),
+        }
+        external_tool_sources(state)
+        for path in external:
+            if descriptor(root, destination(path), hash_file=False) is not None:
+                raise Invalid(f'Legacy tool copy still present: {destination(path)}')
     intent = {**config, 'local_only': [], 'skip_sync': [], 'overrides': []}
-    files = {destination(p): data for p, data in sources.items()}
+    files = {destination(p): data for p, data in sources.items() if p not in external}
     files.update({PROJECT: encoded(config), '.AI/project.md': templates['project.md'],
                   '.AI/START.md': start, '.AI/memory/MEMORY.md': templates['MEMORY.md'],
                   POLICY: encoded(policy), INTENT: encoded(intent), **outputs})
@@ -490,7 +681,8 @@ def package(args, root):
             raise Invalid('Existing .AI is not the same bootstrap; migration/sync required')
         check(root)
         # Never reclassify local source edits as a new upstream base.
-        if any(sha(read_file(root, destination(p))) != v['sha256'] for p, v in canonical.items()):
+        if any(sha(read_file(root, destination(p))) != v['sha256']
+               for p, v in canonical.items() if p not in external):
             raise Invalid('Local source changed; refusing bootstrap over it')
         return [], state
     for rel in ('.claude', '.agents', 'AGENTS.md', 'CLAUDE.md', TXN):
@@ -530,6 +722,50 @@ def package(args, root):
     return actions, state
 
 
+def external_tool_paths(state):
+    if 'tool_placement' not in state:
+        return set()
+    placement = state['tool_placement']
+    source = state.get('source', {})
+    if (not isinstance(placement, dict) or set(placement) != {
+            'schema_version', 'revision', 'manifest_sha256', 'paths'}
+            or type(placement['schema_version']) is not int or placement['schema_version'] != 1
+            or not isinstance(source, dict)
+            or not re.fullmatch(r'[0-9a-f]{40}', str(placement['revision']))
+            or placement['revision'] != source.get('commit_sha')
+            or not TOOL_HEX_DIGEST.fullmatch(str(placement['manifest_sha256']))
+            or placement['manifest_sha256'] != source.get('manifest_sha256')):
+        raise Invalid('Invalid external tool placement')
+    paths = placement['paths']
+    if (not isinstance(paths, list) or not paths
+            or any(not is_tool_source(path) or path not in state['source_files'] for path in paths)
+            or paths != sorted(set(paths))):
+        raise Invalid('Invalid external tool path index')
+    return set(paths)
+
+
+def external_tool_sources(state):
+    paths = external_tool_paths(state)
+    if not paths:
+        return {}
+    placement = state['tool_placement']
+    revision = placement['revision']
+    with tool_store() as store:
+        receipt = verify_tool_generation(store, revision)
+        if receipt['manifest_sha256'] != placement['manifest_sha256']:
+            raise Invalid('External tool manifest differs from the project pin')
+        sources = {}
+        for path in sorted(paths):
+            data = state['source_files'][path]
+            if receipt['files'].get(path, {}).get('sha256') != data['sha256']:
+                raise Invalid(f'External tool differs from source receipt: {path}')
+            content = (store / revision / path).read_bytes()
+            if sha(content) != data['sha256'] or blob(content) != data['blob_sha']:
+                raise Invalid(f'External tool content differs: {path}')
+            sources[path] = content
+    return sources
+
+
 def validate_state(state, config=None):
     if not isinstance(state, dict):
         raise Invalid('Invalid state object')
@@ -545,6 +781,7 @@ def validate_state(state, config=None):
                 not re.fullmatch(r'[0-9a-f]{40}', str(data.get('blob_sha', ''))) or
                 data.get('mode') not in ('100644', '100755')):
             raise Invalid(f'Invalid source state: {path}')
+    external_tool_paths(state)
     if config is None:
         return state
     if (not isinstance(config, dict) or config.get('schema_version') != VERSION or config.get('layout_version') != LAYOUT or
@@ -579,7 +816,13 @@ def load_state(root):
 
 
 def current_context(root, state):
-    sources = {p: read_file(root, data['path']) for p, data in state['source_files'].items()}
+    sources = external_tool_sources(state)
+    for path, data in state['source_files'].items():
+        if path in sources:
+            if descriptor(root, data['path'], hash_file=False) is not None:
+                raise Invalid(f'Legacy tool copy still present: {data["path"]}')
+        else:
+            sources[path] = read_file(root, data['path'])
     sources.update({p: read_file(root, destination(p)) for p in state.get('local_files', [])})
     return context(json_file(root, PROJECT), sources, read_file(root, '.AI/START.md'), json_file(root, POLICY))
 
@@ -749,6 +992,10 @@ def validate_future(root, journal):
 
     state = json.loads(future_bytes(STATE))
     validate_state(state, json.loads(future_bytes(PROJECT)))
+    for path in external_tool_sources(state):
+        target = destination(path)
+        if target in pending or descriptor(root, target, hash_file=False) is not None:
+            raise Invalid(f'Bootstrap would install an external tool inside the project: {path}')
     policy = json.loads(future_bytes(POLICY))
     if not isinstance(policy, dict) or policy.get('schema_version', 1) != 1:
         raise Invalid('Unknown future context policy version')
@@ -834,6 +1081,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=('plan', 'apply', 'build', 'check', 'recover'))
     parser.add_argument('--root', required=True, type=Path)
+    parser.add_argument('--external-tools', action='store_true',
+                        help='use a prepared pinned local tool generation')
     source = parser.add_mutually_exclusive_group()
     source.add_argument('--bundle', type=Path)
     source.add_argument('--source-base')

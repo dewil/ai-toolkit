@@ -32,10 +32,16 @@ from __future__ import annotations
 
 import json
 import sys
+import os
 from pathlib import Path
 
 
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if "AI_TOOLKIT_PROJECT_ROOT" in os.environ:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from toolkit_project import project_root
+    PROJECT_ROOT = project_root(__file__)
 PROJECT_CONFIG_PATH = PROJECT_ROOT / ".redmine-snapshot.json"
 
 

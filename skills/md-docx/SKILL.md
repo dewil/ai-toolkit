@@ -5,7 +5,7 @@ description: "Собрать .docx из markdown, когда документ п
 
 # md-docx
 
-Конвертация markdown -> `.docx` без внешних зависимостей: `.docx` - это zip с XML, и скрипт собирает его сам через `zipfile`. Скрипт-эталон - `scripts/md-docx.py` (top-level папка `scripts/` в корне проекта). Не нужны python-docx, pandoc и LibreOffice.
+Конвертация markdown -> `.docx` без внешних зависимостей: `.docx` - это zip с XML, и скрипт собирает его сам через `zipfile`. Скрипт-эталон - `scripts/md-docx.py` (в корне проекта при обычной установке, в закреплённом комплекте при внешней). Не нужны python-docx, pandoc и LibreOffice.
 
 Разбор markdown общий с `md-pdf`: `md-docx.py` подтягивает `md_to_html` из соседнего `scripts/md-pdf.py`, поэтому **оба скрипта должны лежать рядом** - без `md-pdf.py` сборка docx остановится с сообщением об этом. Следствие удобное: контракт markdown у обоих форматов один, и правка разбора чинит сразу оба.
 
