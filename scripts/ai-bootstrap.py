@@ -665,6 +665,50 @@ def package(args, root):
     return actions, state
 
 
+def external_tool_paths(state):
+    if 'tool_placement' not in state:
+        return set()
+    placement = state['tool_placement']
+    source = state.get('source', {})
+    if (not isinstance(placement, dict) or set(placement) != {
+            'schema_version', 'revision', 'manifest_sha256', 'paths'}
+            or type(placement['schema_version']) is not int or placement['schema_version'] != 1
+            or not isinstance(source, dict)
+            or not re.fullmatch(r'[0-9a-f]{40}', str(placement['revision']))
+            or placement['revision'] != source.get('commit_sha')
+            or not TOOL_HEX_DIGEST.fullmatch(str(placement['manifest_sha256']))
+            or placement['manifest_sha256'] != source.get('manifest_sha256')):
+        raise Invalid('Invalid external tool placement')
+    paths = placement['paths']
+    if (not isinstance(paths, list) or not paths
+            or any(not is_tool_source(path) or path not in state['source_files'] for path in paths)
+            or paths != sorted(set(paths))):
+        raise Invalid('Invalid external tool path index')
+    return set(paths)
+
+
+def external_tool_sources(state):
+    paths = external_tool_paths(state)
+    if not paths:
+        return {}
+    placement = state['tool_placement']
+    revision = placement['revision']
+    with tool_store() as store:
+        receipt = verify_tool_generation(store, revision)
+        if receipt['manifest_sha256'] != placement['manifest_sha256']:
+            raise Invalid('External tool manifest differs from the project pin')
+        sources = {}
+        for path in sorted(paths):
+            data = state['source_files'][path]
+            if receipt['files'].get(path, {}).get('sha256') != data['sha256']:
+                raise Invalid(f'External tool differs from source receipt: {path}')
+            content = (store / revision / path).read_bytes()
+            if sha(content) != data['sha256'] or blob(content) != data['blob_sha']:
+                raise Invalid(f'External tool content differs: {path}')
+            sources[path] = content
+    return sources
+
+
 def validate_state(state, config=None):
     if not isinstance(state, dict):
         raise Invalid('Invalid state object')
@@ -680,6 +724,7 @@ def validate_state(state, config=None):
                 not re.fullmatch(r'[0-9a-f]{40}', str(data.get('blob_sha', ''))) or
                 data.get('mode') not in ('100644', '100755')):
             raise Invalid(f'Invalid source state: {path}')
+    external_tool_paths(state)
     if config is None:
         return state
     if (not isinstance(config, dict) or config.get('schema_version') != VERSION or config.get('layout_version') != LAYOUT or
@@ -714,7 +759,13 @@ def load_state(root):
 
 
 def current_context(root, state):
-    sources = {p: read_file(root, data['path']) for p, data in state['source_files'].items()}
+    sources = external_tool_sources(state)
+    for path, data in state['source_files'].items():
+        if path in sources:
+            if descriptor(root, data['path'], hash_file=False) is not None:
+                raise Invalid(f'Legacy tool copy still present: {data["path"]}')
+        else:
+            sources[path] = read_file(root, data['path'])
     sources.update({p: read_file(root, destination(p)) for p in state.get('local_files', [])})
     return context(json_file(root, PROJECT), sources, read_file(root, '.AI/START.md'), json_file(root, POLICY))
 
