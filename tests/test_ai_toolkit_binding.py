@@ -166,5 +166,30 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(state_path.read_bytes(), before)
 
 
+    def test_path_returns_only_bound_data_and_run_refuses_it(self):
+        manifest = self.repo / "manifest.yaml"
+        manifest.write_text(manifest.read_text() + "  - scripts/resource.json\n")
+        data = b'{"value":1}\n'
+        (self.repo / "scripts" / "resource.json").write_bytes(data)
+        revision = self.revision("resource")
+        self.install(revision)
+        root = self.project("alpha", revision)
+        state_path = root / ".AI" / "canon" / "canon.state.json"
+        state = json.loads(state_path.read_text())
+        state["source_files"]["scripts/resource.json"] = {
+            "path": "scripts/resource.json", "sha256": sha256(data).hexdigest(),
+        }
+        state_path.write_text(json.dumps(state))
+        result = self.bind(root, revision, "scripts/resource.json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.invoke("path", "--root", str(root), "resource.json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path = Path(result.stdout.strip())
+        self.assertTrue(path.is_relative_to(self.data))
+        self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(self.invoke("run", "--root", str(root), "resource.json").returncode, 2)
+        self.assertEqual(self.invoke("path", "--root", str(root), "demo.py").returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
