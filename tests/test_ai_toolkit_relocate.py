@@ -32,6 +32,27 @@ sys.exit(mod.main(sys.argv[2:]))
 """
 
 
+MIRROR = """
+import importlib.util
+import sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('test_ai_sync', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+bundle = Path(sys.argv[2])
+def loader(args):
+    def read(rel, max_bytes=None):
+        data = (bundle / rel).read_bytes()
+        if max_bytes is not None and len(data) > max_bytes:
+            raise ValueError('oversize fixture')
+        return data
+    return read, {'kind': 'https', 'base': args.source_base,
+                  'commit_sha': args.source_base.rsplit('/',1)[1]}
+mod.ab.loader = loader
+sys.exit(mod.main(sys.argv[3:]))
+"""
+
+
 class ToolRelocationTests(unittest.TestCase):
     def setUp(self):
         self.install = external.ExternalContextTests()
@@ -110,6 +131,47 @@ class ToolRelocationTests(unittest.TestCase):
         recovered = self.invoke("recover")
         self.assertEqual(recovered.returncode, 0, recovered.stderr)
         self.assert_relocated()
+
+
+    def test_following_sync_keeps_external_paths_and_updates_pin(self):
+        plan = self.plan()
+        moved = self.invoke("relocate", "--expect-plan", plan["plan_sha256"])
+        self.assertEqual(moved.returncode, 0, moved.stderr)
+        bundle = self.install.client.bundle
+        (bundle / TOOL).write_bytes(b"synthetic next tool")
+        (bundle / "rules/wiki.md").write_bytes(b"# Updated wiki rule\n")
+        self.install.git("add", ".")
+        self.install.git("commit", "-qm", "next")
+        revision = self.install.git("rev-parse", "HEAD")
+        url = "https://raw.githubusercontent.com/example/toolkit/" + revision
+        def sync(command, *args):
+            return subprocess.run(
+                [sys.executable, "-B", "-c", MIRROR, str(SYNC), str(bundle),
+                 command, "--root", str(self.root), "--source-base", url, *args],
+                text=True, capture_output=True, timeout=30,
+            )
+        before = fixture.snapshot(self.root)
+        denied = sync("plan")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertEqual(fixture.snapshot(self.root), before)
+        install = subprocess.run(
+            [sys.executable, "-B", str(external.CLI), "install", "--source-repo",
+             str(bundle), "--revision", revision], text=True, capture_output=True, timeout=20,
+        )
+        self.assertEqual(install.returncode, 0, install.stderr)
+        proposal = sync("plan")
+        self.assertEqual(proposal.returncode, 0, proposal.stderr)
+        next_plan = json.loads(proposal.stdout)
+        self.assertTrue(next_plan["applicable"], next_plan)
+        result = sync("apply", "--expect-plan", next_plan["plan_sha256"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.copy.exists())
+        state = json.loads(self.install.path.read_text())
+        self.assertEqual(state["source"]["commit_sha"], revision)
+        self.assertEqual(state["tool_placement"]["revision"], revision)
+        self.assertEqual(state["tool_placement"]["paths"], [TOOL])
+        self.assertIn("Updated wiki rule", (self.root / ".AI/rules/wiki.md").read_text())
+        self.assertEqual(self.invoke("check").returncode, 0)
 
 
 if __name__ == "__main__":
