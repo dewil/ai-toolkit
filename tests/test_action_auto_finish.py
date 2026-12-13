@@ -116,5 +116,66 @@ class AutoFinishTest(unittest.TestCase):
         self.assertFalse(self.record_path().exists())
 
 
+    def test_conflicting_registration_is_atomic(self):
+        from concurrent.futures import ThreadPoolExecutor
+        variants = [NEW, "ALT"]
+        with ThreadPoolExecutor(2) as pool:
+            outcomes = list(pool.map(self.plan, variants))
+        self.assertEqual(sorted(r.returncode for r in outcomes), [0, 2])
+        for value, outcome in zip(variants, outcomes):
+            self.doc.write_text(f"head {value} tail\n")
+            self.assertEqual(self.finish().returncode, outcome.returncode)
+
+    def test_projects_isolated_and_success_not_consumed(self):
+        self.assertEqual(self.plan().returncode, 0)
+        config = self.proj / ".AI/project.json"
+        config.write_text(json.dumps({"project_id": str(uuid.uuid4())}))
+        self.assertEqual(self.finish().returncode, 0)
+        config.write_text("not-json")
+        self.assert_refused(self.finish())
+        config.write_text(json.dumps({"project_id": self.pid}))
+        self.doc.write_text(f"head {NEW} tail\n")
+        self.assertEqual(self.finish().returncode, 0)
+        self.doc.write_text(f"head {NEW} tail\n ")
+        self.assert_refused(self.finish())
+
+    def test_explicit_cannot_replace_registered(self):
+        first = self.plan()
+        self.assertEqual(first.returncode, 0)
+        other = self.plan("ALT", project=False)
+        self.assertEqual(other.returncode, 0)
+        self.assert_refused(self.finish())
+        ledger, receipt = self.base / "l-T.json", self.base / "r-T.json"
+        fields = json.loads(receipt.read_text())
+        receipt.write_text(json.dumps(dict(fields, text_file=str(self.doc))))
+        def verify(pin):
+            return self.cli("finish", "--task", "T", "--ledger", str(ledger),
+                            "--receipt", str(receipt), "--text-pin", pin.strip())
+        self.doc.write_text("head ALT tail\n")
+        self.assert_refused(verify(other.stdout))
+        self.doc.write_text(f"head {NEW} tail\n")
+        self.assertEqual(verify(first.stdout).returncode, 0)
+
+    def test_private_state_required(self):
+        self.assertEqual(self.plan().returncode, 0)
+        self.doc.write_text(f"head {NEW} tail\n")
+        path = self.record_path()
+        path.chmod(0o644)
+        self.assert_refused(self.finish())
+        path.chmod(0o600)
+        path.parent.chmod(0o755)
+        self.assert_refused(self.finish())
+        path.parent.chmod(0o700)
+        moved = path.rename(self.base / "copy")
+        path.symlink_to(moved)
+        self.assert_refused(self.finish())
+        self.assert_refused(self.plan())
+        path.unlink()
+        moved.rename(path)
+        location = path.parent.rename(self.base / "directory")
+        path.parent.symlink_to(location, target_is_directory=True)
+        self.assert_refused(self.finish())
+
+
 if __name__ == "__main__":
     unittest.main()

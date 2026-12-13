@@ -11,6 +11,8 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import tempfile
+import uuid
 
 
 class Refused(Exception):
@@ -209,6 +211,69 @@ def text_pin(task, name, data):
     return hashlib.sha256(identity + b"\0" + data).hexdigest()
 
 
+def registered_text(task, planned=None):
+    """Only the project launcher supplies the identity for automatic checks."""
+    root = os.environ.get("AI_TOOLKIT_PROJECT_ROOT")
+    if root is None:
+        return None
+    if not root or os.path.realpath(root, strict=True) != root:
+        raise Refused("Check the project root")
+    config = json.loads(snapshot(str(Path(root) / ".AI/project.json")),
+                        object_pairs_hook=unique_object)
+    project = config["project_id"]
+    if str(uuid.UUID(str(project))) != project:
+        raise Refused("Check project identity")
+
+    directory = Path.home()
+    if not directory.is_absolute() or os.path.realpath(directory, strict=True) != str(directory):
+        raise Refused("Check the coordinator home")
+    for part in (".local", "state", "ai-toolkit", "projects", project, "exact-text"):
+        directory /= part
+        if planned is not None:
+            directory.mkdir(mode=0o700, exist_ok=True)
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            if planned is None:
+                return None
+            raise
+        if not stat.S_ISDIR(info.st_mode):
+            raise Refused("Invalid local plan directory")
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise Refused("Check private permissions on the plan directory")
+
+    path = directory / (hashlib.sha256(task.encode()).hexdigest() + ".json")
+    if planned is not None:
+        name, pin = planned
+        data = json.dumps(dict(project=project, task=task, file=name, pin=pin)).encode()
+        # Publish once, never replace another coordinator's plan.
+        with tempfile.NamedTemporaryFile(dir=directory) as tmp:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            try:
+                os.link(tmp.name, path)
+            except FileExistsError:
+                pass
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if planned is None:
+            return None
+        raise
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+        raise Refused("Check private permissions on the text plan")
+    record = read_object(snapshot(str(path)))
+    if (set(record) != {"project", "task", "file", "pin"}
+            or record["project"] != project or record["task"] != task):
+        raise Refused("Check the registered project and task")
+    stored = record["file"], record["pin"]
+    if planned is not None and stored != planned:
+        raise Refused("A different replacement is already registered for this task")
+    return stored
+
+
 def plan_text(args):
     # Even fully escaped UTF-8 replacements fit with room for JSON syntax.
     limit = 13 * TEXT_LIMIT
@@ -227,7 +292,9 @@ def plan_text(args):
         raise Refused("Specify a single unambiguous occurrence")
     if len(data) - len(old) + len(new) > TEXT_LIMIT:
         raise Refused("Expected result exceeds 1 MiB")
-    print(text_pin(args.task, args.file, data.replace(old, new, 1)))
+    pin = text_pin(args.task, args.file, data.replace(old, new, 1))
+    registered_text(args.task, (args.file, pin))
+    print(pin)
 
 
 def finish(args):
@@ -258,9 +325,15 @@ def finish(args):
             or report.get("coverage") not in ("complete", "partial")):
         raise Refused("Provide a nonempty usage ledger for this task")
     result = {"coverage": report["coverage"], "cleanup": receipt["cleanup"]}
+    expected = registered_text(args.task)
     if args.text_pin is not None:
-        name = receipt["text_file"]
-        if text_pin(args.task, name, snapshot(name)) != args.text_pin:
+        explicit = receipt["text_file"], args.text_pin
+        if expected is not None and expected != explicit:
+            raise Refused("Explicit replacement differs from the registered plan")
+        expected = explicit
+    if expected is not None:
+        name, pin = expected
+        if text_pin(args.task, name, snapshot(name)) != pin:
             raise Refused("Document differs from the planned replacement")
         result["text"] = "exact"
     print(json.dumps(result))
