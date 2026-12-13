@@ -24,12 +24,12 @@ def unique_object(pairs):
     return result
 
 
-def read_object(raw):
+def read_object(raw, *, allow_spaces=False):
     obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
     if not isinstance(obj, dict):
         raise Refused("Expected a JSON object")
     for value in obj.values():
-        if not isinstance(value, str) or not value.strip() or "\0" in value:
+        if not isinstance(value, str) or not (value if allow_spaces else value.strip()) or "\0" in value:
             raise Refused("Expected nonempty text fields")
         value.encode("utf-8")
     return obj
@@ -179,6 +179,57 @@ def release(args):
     print(head)
 
 
+TEXT_LIMIT = 1 << 20
+
+
+def snapshot(name):
+    path = Path(name)
+    if not path.is_absolute() or os.path.realpath(name, strict=True) != name:
+        raise Refused("Use an absolute canonical document path without symlinks")
+    with open(path, "rb", opener=lambda p, flags: os.open(
+            p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as src:
+        before = os.fstat(src.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_size > TEXT_LIMIT:
+            raise Refused("Expected a regular document up to 1 MiB")
+        data = src.read(TEXT_LIMIT + 1)
+        after = path.lstat()
+    if (not os.path.samestat(before, after) or len(data) != before.st_size
+            or before.st_ctime_ns != after.st_ctime_ns or os.path.realpath(name, strict=True) != name):
+        raise Refused("Document changed during verification")
+    if b"\0" in data:
+        raise Refused("Expected UTF-8 text without NUL")
+    data.decode("utf-8")
+    return data
+
+
+def text_pin(task, name, data):
+    if not task.strip():
+        raise Refused("Provide a task ID")
+    identity = json.dumps(["exact-text-v1", task, name], ensure_ascii=True).encode()
+    return hashlib.sha256(identity + b"\0" + data).hexdigest()
+
+
+def plan_text(args):
+    # Even fully escaped UTF-8 replacements fit with room for JSON syntax.
+    limit = 13 * TEXT_LIMIT
+    raw = sys.stdin.buffer.read(limit + 1)
+    if len(raw) > limit:
+        raise Refused("Replacement request too large")
+    change = read_object(raw, allow_spaces=True)
+    if set(change) != {"old", "new"} or change["old"] == change["new"]:
+        raise Refused("Specify distinct old and new text")
+    data = snapshot(args.file)
+    if hashlib.sha256(data).hexdigest() != args.source_sha256:
+        raise Refused("Source changed; review the original again")
+    old, new = change["old"].encode(), change["new"].encode()
+    pos = data.find(old)
+    if pos < 0 or data.find(old, pos + 1) >= 0:
+        raise Refused("Specify a single unambiguous occurrence")
+    if len(data) - len(old) + len(new) > TEXT_LIMIT:
+        raise Refused("Expected result exceeds 1 MiB")
+    print(text_pin(args.task, args.file, data.replace(old, new, 1)))
+
+
 def finish(args):
     receipt = read_object(args.receipt.read_bytes())
     fields = {"task", "acceptance", "cleanup", "evidence"}
@@ -189,6 +240,8 @@ def finish(args):
             raise Refused("Schedule the next cleanup check with a future timestamp and offset")
     elif receipt.get("cleanup") != "clean":
         raise Refused("Record cleanup or the reason for retaining resources")
+    if args.text_pin is not None:
+        fields.add("text_file")
     if set(receipt) != fields or receipt["task"] != args.task or receipt["acceptance"] != "pass":
         raise Refused("Verify task, acceptance, evidence and cleanup before closing")
     path = Path(__file__).resolve().with_name("session-cost.py")
@@ -204,7 +257,13 @@ def finish(args):
             or not isinstance(report.get("rows"), list) or not report["rows"]
             or report.get("coverage") not in ("complete", "partial")):
         raise Refused("Provide a nonempty usage ledger for this task")
-    print(json.dumps({"coverage": report["coverage"], "cleanup": receipt["cleanup"]}))
+    result = {"coverage": report["coverage"], "cleanup": receipt["cleanup"]}
+    if args.text_pin is not None:
+        name = receipt["text_file"]
+        if text_pin(args.task, name, snapshot(name)) != args.text_pin:
+            raise Refused("Document differs from the planned replacement")
+        result["text"] = "exact"
+    print(json.dumps(result))
 
 
 def main():
@@ -222,12 +281,18 @@ def main():
     check_release.add_argument("--tested", required=True)
     check_release.add_argument("--reviewed", required=True)
     check_finish = actions.add_parser("finish", allow_abbrev=False)
+    check_finish.add_argument("--text-pin")
+    plan = actions.add_parser("plan-text", allow_abbrev=False)
+    plan.add_argument("--task", required=True)
+    plan.add_argument("--file", required=True)
+    plan.add_argument("--source-sha256", required=True)
     check_finish.add_argument("--task", required=True)
     check_finish.add_argument("--ledger", type=Path, required=True)
     check_finish.add_argument("--receipt", type=Path, required=True)
     args = parser.parse_args()
     try:
-        {"write": write, "mail": mail, "release": release, "finish": finish}[args.action](args)
+        {"write": write, "mail": mail, "release": release, "finish": finish,
+         "plan-text": plan_text}[args.action](args)
         return 0
     except Refused as error:
         print(error, file=sys.stderr)

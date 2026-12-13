@@ -140,6 +140,29 @@ class ExactTextTest(unittest.TestCase):
         self.deny(self.finish(p, None))
         self.deny(self.finish(None, self.f))
 
+    def test_literal_utf8_and_line_endings(self):
+        before = "### Заголовок\r\n\r\nПроверьтте номер 0042.\r\n".encode()
+        self.apply(before)
+        pin = self.pin(old="Проверьтте", new="Проверьте")
+        self.assertEqual(Path(self.f).read_bytes(), before)
+        expected = before.replace("тте".encode(), "те".encode())
+        for wrong in (before, expected[1:], expected.replace(b"\r\n", b"\n")):
+            self.apply(wrong)
+            self.deny(self.finish(pin, self.f))
+        self.apply(expected)
+        self.assertEqual(self.finish(pin, self.f).returncode, 0)
+        spaces = self.pin(old=" 0042", new="  ")
+        self.apply(expected.replace(b" 0042", b"  "))
+        self.assertEqual(self.finish(spaces, self.f).returncode, 0)
+
+    def test_loop_and_fifo(self):
+        link = self.d / "loop"
+        link.symlink_to(link)
+        fifo = self.d / "fifo"
+        os.mkfifo(fifo)
+        for obj in (link, fifo):
+            self.deny(self.plan(path=str(obj), sha="0" * 64))
+
     def test_no_bypass_of_old_requirements(self):
         p = self.pin()
         self.apply()
