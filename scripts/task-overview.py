@@ -3,7 +3,8 @@
 
 Public API: read_snapshot(roots, *, now=None). Roots are supplied by the caller;
 authorization and native session observations belong to the embedding application.
-No project code, subprocess, transcript or persistent registry is used.
+The API uses no project code, subprocess, transcript or persistent registry.
+The project CLI also checks local completion receipts after building the snapshot.
 """
 import argparse
 from datetime import datetime, timezone
@@ -542,12 +543,78 @@ def read_snapshot(roots, *, now=None):
                 tasks=tasks, diagnostics=diagnostics)
 
 
+def _verified_local_task(project, task, budget):
+    """Check a historical receipt, never the document named by the plan."""
+    if str(uuid.UUID(project)) != project:
+        return False
+    directory = Path.home()
+    if not directory.is_absolute() or directory.resolve(strict=True) != directory:
+        return False
+    for part in ('.local', 'state', 'ai-toolkit', 'projects', project, 'exact-text'):
+        directory /= part
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            return True  # No local plans for this project.
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        return False
+    key = hashlib.sha256(task.encode()).hexdigest()
+    plan, proof = key + '.json', key + '.verified'
+    store = _Root(directory, budget)
+    try:
+        for name in (plan, proof):
+            try:
+                info = os.stat(name, dir_fd=store.fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return name == plan
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+                return False
+        raw = store.read(plan)
+        record = _json(raw.decode('utf-8'))
+        return (isinstance(record, dict) and record.get('project') == project
+                and record.get('task') == task
+                and store.read(proof) == hashlib.sha256(raw).hexdigest().encode())
+    finally:
+        store.close()
+
+
+def _check_local_completions(snapshot, roots):
+    # The embedded reader and direct CLI retain the file-only v1 contract.
+    root = os.environ.get('AI_TOOLKIT_PROJECT_ROOT')
+    if root is None:
+        return
+    budget = [0]
+    kept = []
+    for task in snapshot['tasks']:
+        index = task['source_index']
+        if task['status'] != 'done':
+            kept.append(task)
+            continue
+        try:
+            if (not os.path.samefile(root, roots[index])
+                    or _verified_local_task(task['project_id'], task['task_id'], budget)):
+                kept.append(task)
+                continue
+        except (OSError, ValueError, RuntimeError, ReadFailure):
+            pass
+        code = 'unverified_text_completion'
+        snapshot['diagnostics'].append(dict(
+            code=code, message=code.replace('_', ' '), source_index=index,
+            project_id=task['project_id'], task_id=task['task_id'], path=task['owner_ref']))
+        snapshot['coverage'] = 'partial'
+    snapshot['tasks'] = kept
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', action='append', required=True, help='explicit client root (repeatable)')
     parser.add_argument('--json', action='store_true', help='emit v1 JSON instead of a human table')
     args = parser.parse_args(argv)
     snapshot = read_snapshot(args.root)
+    _check_local_completions(snapshot, args.root)
     if args.json:
         print(json.dumps(snapshot, ensure_ascii=False, allow_nan=False))
     else:

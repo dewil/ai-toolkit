@@ -112,5 +112,55 @@ class VerifiedDoneTest(unittest.TestCase):
         self.assertEqual(self.ids(data), {"T", "N"})
 
 
+    def test_cancelled_and_backlog_unchanged(self):
+        self.plan()
+        self.put_cards("T")
+        path = self.proj / "docs/done/T.md"
+        meta = json.loads(card("T").splitlines()[1])
+        meta["status"] = "cancelled"
+        meta["ai_task"]["blocker"] = {"reason": "withdrawn"}
+        path.write_text("---\n" + json.dumps(meta) + "\n---\n# Title\n")
+        r, data = self.overview()
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(data["tasks"][0]["status"], "cancelled")
+        meta["status"] = "in_progress"
+        meta["ai_task"].update(phase="acceptance", blocker=None,
+                               next_step=dict(actor="team", action="review"))
+        path = path.rename(self.proj / "docs/backlog/T.md")
+        path.write_text("---\n" + json.dumps(meta) + "\n---\n# Title\n")
+        r, data = self.overview()
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(self.ids(data), {"T"})
+
+    def test_broken_state_and_history(self):
+        self.plan()
+        self.fix_doc()
+        self.assertEqual(self.finish().returncode, 0)
+        self.put_cards("T", "N")
+        self.doc.unlink()
+        self.assertEqual(self.overview()[0].returncode, 0)
+        plan, = self.home.rglob("exact-text/*.json")
+        proof = plan.with_suffix(".verified")
+        self.assertEqual(proof.read_bytes(), hashlib.sha256(plan.read_bytes()).hexdigest().encode())
+        for path in (proof, plan):
+            original = path.read_bytes()
+            path.write_bytes(b"corrupt")
+            r, data = self.overview()
+            self.assertEqual(r.returncode, 3)
+            self.assertEqual(self.ids(data), {"N"})
+            self.assertNotIn(str(path), r.stdout + r.stderr)
+            self.assertEqual(path.read_bytes(), b"corrupt")
+            path.write_bytes(original)
+            path.chmod(0o644)
+            self.assertEqual(self.overview()[0].returncode, 3)
+            path.chmod(0o600)
+            other = path.rename(self.tmp / path.name)
+            path.symlink_to(other)
+            self.assertEqual(self.overview()[0].returncode, 3)
+            path.unlink()
+            other.rename(path)
+        self.assertEqual(self.overview()[0].returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

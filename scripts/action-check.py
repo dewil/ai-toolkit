@@ -211,6 +211,18 @@ def text_pin(task, name, data):
     return hashlib.sha256(identity + b"\0" + data).hexdigest()
 
 
+def publish_once(path, data):
+    # Publish once, never replace another coordinator's plan.
+    with tempfile.NamedTemporaryFile(dir=path.parent) as tmp:
+        tmp.write(data)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        try:
+            os.link(tmp.name, path)
+        except FileExistsError:
+            pass
+
+
 def registered_text(task, planned=None):
     """Only the project launcher supplies the identity for automatic checks."""
     root = os.environ.get("AI_TOOLKIT_PROJECT_ROOT")
@@ -246,15 +258,7 @@ def registered_text(task, planned=None):
     if planned is not None:
         name, pin = planned
         data = json.dumps(dict(project=project, task=task, file=name, pin=pin)).encode()
-        # Publish once, never replace another coordinator's plan.
-        with tempfile.NamedTemporaryFile(dir=directory) as tmp:
-            tmp.write(data)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            try:
-                os.link(tmp.name, path)
-            except FileExistsError:
-                pass
+        publish_once(path, data)
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -264,14 +268,24 @@ def registered_text(task, planned=None):
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
             or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
         raise Refused("Check private permissions on the text plan")
-    record = read_object(snapshot(str(path)))
+    raw = snapshot(str(path))
+    record = read_object(raw)
     if (set(record) != {"project", "task", "file", "pin"}
             or record["project"] != project or record["task"] != task):
         raise Refused("Check the registered project and task")
     stored = record["file"], record["pin"]
     if planned is not None and stored != planned:
         raise Refused("A different replacement is already registered for this task")
-    return stored
+    return stored, path.with_suffix(".verified"), hashlib.sha256(raw).hexdigest().encode()
+
+
+def confirm_text(path, digest):
+    publish_once(path, digest)
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+            or snapshot(str(path)) != digest):
+        raise Refused("Check the local completion receipt")
 
 
 def plan_text(args):
@@ -325,7 +339,8 @@ def finish(args):
             or report.get("coverage") not in ("complete", "partial")):
         raise Refused("Provide a nonempty usage ledger for this task")
     result = {"coverage": report["coverage"], "cleanup": receipt["cleanup"]}
-    expected = registered_text(args.task)
+    registered = registered_text(args.task)
+    expected = registered[0] if registered else None
     if args.text_pin is not None:
         explicit = receipt["text_file"], args.text_pin
         if expected is not None and expected != explicit:
@@ -335,6 +350,8 @@ def finish(args):
         name, pin = expected
         if text_pin(args.task, name, snapshot(name)) != pin:
             raise Refused("Document differs from the planned replacement")
+        if registered:
+            confirm_text(registered[1], registered[2])
         result["text"] = "exact"
     print(json.dumps(result))
 
