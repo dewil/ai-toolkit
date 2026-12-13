@@ -66,6 +66,9 @@ print('decision', shell.returncode)
 p = Path('threshold.py')
 p.write_bytes(p.read_bytes().replace(b'> 5', b'>= 5'))
 """)
+        self.git('update-index', '--assume-unchanged', 'threshold.py', root=wt)
+        self.assertEqual(self.invoke(mode='implement', target=wt, args=flags, dry=True).returncode, 2)
+        self.git('update-index', '--no-assume-unchanged', 'threshold.py', root=wt)
         ignored = wt / 'temporary.py'
         with (common / 'info/exclude').open('a') as exclusions:
             exclusions.write('\ntemporary.py\n')

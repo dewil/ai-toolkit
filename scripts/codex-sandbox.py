@@ -160,6 +160,9 @@ def check_sdd_write(root, common, forwarded, dry_run):
                                     forwarded[-1])):
             raise PreflightError("SDD: use a fresh implement launch with the attested model "
                                  "and explicit effort; see skills/implement/SKILL.md")
+    if any(row[:1].islower() or row.startswith("S")
+           for row in git("ls-files", "-v", "-z").split("\0")):
+        raise PreflightError("SDD: use a full checkout without hidden index flags")
     if git("status", "--porcelain=v1", "--untracked-files=all", "--ignored=traditional",
            "--ignore-submodules=none"):
         raise PreflightError("SDD: worktree changed, preserve changes and recheck before writing")

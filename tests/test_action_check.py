@@ -80,6 +80,21 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual((r.returncode, r.stdout), (2, b""))
                 self.assertTrue(r.stderr)
 
+    def test_hidden_tracked_changes(self):
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                git(self.repo, "update-index", "--" + flag, "f.txt")
+                (self.repo / "f.txt").write_text("different")
+                self.assertEqual(self.rel().returncode, 2)
+                git(self.repo, "update-index", "--no-" + flag, "f.txt")
+                git(self.repo, "checkout", "--", "f.txt")
+
+    def test_nested_root_refused(self):
+        child = self.repo / "subdir"
+        child.mkdir()
+        self.assertEqual(run("release", "--repo", child, "--tested", self.head,
+                             "--reviewed", self.head).returncode, 2)
+
     def test_dirty_tree(self):
         (self.repo / "f.txt").write_text("2\n")
         self.assertEqual(self.rel().returncode, 2)
@@ -135,6 +150,25 @@ class FinishTests(unittest.TestCase):
                 self.assertEqual((r.returncode, r.stdout), (2, b""))
                 self.assertTrue(r.stderr)
                 self.assertNotIn(b"SECRET-EV", r.stderr)
+
+    def test_broken_cost_module_refuses_without_traceback(self):
+        script = self.d / SCRIPT.name
+        script.write_bytes(SCRIPT.read_bytes())
+        receipt = self.d / "r.json"
+        receipt.write_text(json.dumps(self.good()))
+        for body in ("invalid syntax here", "raise SystemExit(0)",
+                     "def task_report(path): return 1 / 0",
+                     "def task_report(path): return 1", "def task_report(path): return {}",
+                     "def task_report(path): return dict(task_id='T',rows='bad',coverage='oops')"):
+            with self.subTest(body=body):
+                (self.d / "session-cost.py").write_text(body)
+                result = subprocess.run(["python3", "-B", str(script), "finish",
+                                         "--receipt", str(receipt), "--task", "T",
+                                         "--ledger", str(self.d / "l.json")],
+                                        capture_output=True)
+                self.assertEqual((result.returncode, result.stdout), (2, b""))
+                self.assertNotIn(b"Traceback", result.stderr)
+                self.assertNotIn(b"SECRET-EV", result.stderr)
 
     def test_bad_ledger(self):
         for led in ({"schema_version": 1, "task_id": "T", "records": []},
