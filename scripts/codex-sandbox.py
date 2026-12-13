@@ -93,93 +93,38 @@ def git_common_dir(root, required):
     return None
 
 
-def _unique_sdd_fields(pairs):
-    record = dict(pairs)
-    if len(record) != len(pairs):
-        raise PreflightError("SDD: duplicate field in coordinator record")
-    return record
-
-
 def check_sdd_write(root, common, forwarded, dry_run):
-    """Opt in outside the writable tree. The coordinator attests the independent RED."""
-    directory = common / "ai-toolkit-sdd"
+    # Existing installations without the pilot keep the standalone launcher.
     try:
-        info = directory.lstat()
+        (common / "ai-toolkit-sdd").lstat()
     except FileNotFoundError:
         return
     except OSError as error:
         raise PreflightError("SDD: cannot check repository policy") from error
-    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) != 0o700):
-        raise PreflightError("SDD: expected a private coordinator directory (0700)")
 
-    def git(*args):
-        result = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(root), *args], capture_output=True,
-                                env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"), timeout=15)
-        if result.returncode:
-            raise PreflightError("SDD: cannot verify worktree and HEAD")
-        return os.fsdecode(result.stdout).rstrip("\n")
+    def validate_launch(author):
+        if forwarded or not dry_run:
+            # Only the documented fresh-start form is qualified for this pilot.
+            prefix = ["-s", "workspace-write", "-p", "implement", "-c",
+                      "model=" + author, "-c"]
+            if (len(forwarded) != len(prefix) + 1 or forwarded[:-1] != prefix
+                    or not re.fullmatch(r"model_reasoning_effort=(low|medium|high|xhigh|max|ultra)",
+                                        forwarded[-1])):
+                raise PreflightError("SDD: use a fresh implement launch with the attested model "
+                                     "and explicit effort; see skills/implement/SKILL.md")
 
-    metadata = Path(git("rev-parse", "--absolute-git-dir")).resolve(strict=True)
-    if metadata.parent != common / "worktrees":
-        raise PreflightError("SDD: expected a registered linked worktree")
-    receipt = directory / (metadata.name + ".json")
+    import importlib.util
+    path = Path(__file__).resolve().with_name("action-check.py")
+    spec = importlib.util.spec_from_file_location("action_check", path)
+    checks = importlib.util.module_from_spec(spec)
     try:
-        fd = os.open(receipt, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
-                raise PreflightError("SDD: expected a private coordinator record (0600)")
-            raw = stream.read(16385)
-            if len(raw) > 16384:
-                raise PreflightError("SDD: oversized coordinator record")
-            record = json.loads(raw, object_pairs_hook=_unique_sdd_fields)
-    except (OSError, ValueError, RecursionError) as error:
-        raise PreflightError("SDD: use audit until the coordinator records independent RED for "
-                             + receipt.name) from error
-    fields = {"schema_version", "root", "head", "task", "author_model", "tester_model",
-              "red", "evidence_sha256"}
-    if (not isinstance(record, dict) or set(record) != fields
-            or type(record["schema_version"]) is not int or record["schema_version"] != 1
-            or any(not isinstance(record[k], str) or not record[k].strip()
-                   for k in fields - {"schema_version"})):
-        raise PreflightError("SDD: invalid coordinator record schema")
-    models = {record[key].strip().casefold() for key in ("author_model", "tester_model")}
-    if (len(models) != 2 or "unknown" in models or record["red"] != "confirmed"
-            or not re.fullmatch("[0-9a-f]{64}", record["evidence_sha256"])):
-        raise PreflightError("SDD: independent RED evidence is incomplete")
-    if record["root"] != str(root) or record["head"] != git("rev-parse", "--verify", "HEAD"):
-        raise PreflightError("SDD: worktree or HEAD changed, verify independent tests again")
-    if forwarded or not dry_run:
-        # Only the documented fresh-start form is qualified for this pilot.
-        prefix = ["-s", "workspace-write", "-p", "implement", "-c",
-                  "model=" + record["author_model"], "-c"]
-        if (len(forwarded) != len(prefix) + 1 or forwarded[:-1] != prefix
-                or not re.fullmatch(r"model_reasoning_effort=(low|medium|high|xhigh|max|ultra)",
-                                    forwarded[-1])):
-            raise PreflightError("SDD: use a fresh implement launch with the attested model "
-                                 "and explicit effort; see skills/implement/SKILL.md")
-    if any(row[:1].islower() or row.startswith("S")
-           for row in git("ls-files", "-v", "-z").split("\0")):
-        raise PreflightError("SDD: use a full checkout without hidden index flags")
-    if git("status", "--porcelain=v1", "--untracked-files=all", "--ignored=traditional",
-           "--ignore-submodules=none"):
-        raise PreflightError("SDD: worktree changed, preserve changes and recheck before writing")
-    if not dry_run:
-        # The coordinator serializes issuance. A second launcher must lose the
-        # unlink race even if it already read the same authorization.
-        try:
-            if not os.path.samestat(info, receipt.lstat()):
-                raise PreflightError("SDD: coordinator record changed during preflight")
-            receipt.unlink()
-            parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                os.fsync(parent)
-            finally:
-                os.close(parent)
-        except OSError as error:
-            raise PreflightError("SDD: cannot consume this authorization; recheck with coordinator") from error
+        spec.loader.exec_module(checks)
+    except (Exception, SystemExit) as error:
+        raise PreflightError("SDD: restore the matching action-check.py before launch") from error
+    try:
+        checks.check_sdd_write(root, common, dry_run=dry_run, validate_launch=validate_launch)
+    except checks.Refused as error:
+        raise PreflightError("SDD: " + str(error).removeprefix("SDD: ")) from error
 
 
 def secret_paths(root):
@@ -363,6 +308,9 @@ def command(args, forwarded, empty_file):
             or root == codex_home or root in codex_home.parents
             or codex_home in root.parents):
         raise PreflightError(f"object directory overlaps HOME or CODEX_HOME: {root}")
+    if args.mode == "implement" and any(name in os.environ for name in
+            ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")):
+        raise PreflightError("SDD: remove Git path overrides before starting implement")
     common = git_common_dir(root, args.mode == "implement")
     masked = list(secret_paths(root))
     if not args.dry_run:

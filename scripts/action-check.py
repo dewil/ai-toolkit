@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Read-only preconditions for opt-in mail, release and task completion hooks."""
+"""Coordinator checks for write access, mail, release and task completion."""
 import argparse
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
+import stat
 import subprocess
 import sys
 
@@ -52,10 +54,109 @@ def mail(args):
         raise Refused("Mail output failed; discard the partial payload") from None
 
 
-def release(args):
-    repo = args.repo.resolve(strict=True)
+def git_environment():
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["GIT_OPTIONAL_LOCKS"] = "0"
+
+    return env
+
+
+def write(args):
+    root = args.worktree.resolve(strict=True)
+    metadata = subprocess.check_output(
+        ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        env=git_environment(), stderr=subprocess.PIPE, timeout=15,
+    )
+    common = Path(os.fsdecode(metadata).rstrip("\n")).resolve(strict=True)
+    check_sdd_write(root, common, dry_run=args.dry_run, task=args.task, model=args.model)
+
+
+def check_sdd_write(root, common, *, dry_run, task=None, model=None, validate_launch=None):
+    """Opt in outside the writable tree. The coordinator attests the independent RED."""
+    directory = common / "ai-toolkit-sdd"
+    try:
+        info = directory.lstat()
+    except FileNotFoundError as error:
+        raise Refused("SDD: no coordinator policy for this repository") from error
+    except OSError as error:
+        raise Refused("SDD: cannot check repository policy") from error
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        raise Refused("SDD: expected a private coordinator directory (0700)")
+
+    def git(*args):
+        result = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(root), *args], capture_output=True,
+                                env=git_environment(), timeout=15)
+        if result.returncode:
+            raise Refused("SDD: cannot verify worktree and HEAD")
+        return os.fsdecode(result.stdout).rstrip("\n")
+
+    if Path(git("rev-parse", "--show-toplevel")).resolve(strict=True) != root:
+        raise Refused("SDD: select the exact worktree root")
+    if Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")).resolve(strict=True) != common:
+        raise Refused("SDD: Git directory differs from the selected repository")
+    metadata = Path(git("rev-parse", "--absolute-git-dir")).resolve(strict=True)
+    if metadata.parent != common / "worktrees":
+        raise Refused("SDD: expected a registered linked worktree")
+    receipt = directory / (metadata.name + ".json")
+    try:
+        fd = os.open(receipt, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+                raise Refused("SDD: expected a private coordinator record (0600)")
+            raw = stream.read(16385)
+            if len(raw) > 16384:
+                raise Refused("SDD: oversized coordinator record")
+            record = json.loads(raw, object_pairs_hook=unique_object)
+    except (OSError, ValueError, RecursionError) as error:
+        raise Refused("SDD: use audit until the coordinator records independent RED for "
+                             + receipt.name) from error
+    fields = {"schema_version", "root", "head", "task", "author_model", "tester_model",
+              "red", "evidence_sha256"}
+    if (not isinstance(record, dict) or set(record) != fields
+            or type(record["schema_version"]) is not int or record["schema_version"] != 1
+            or any(not isinstance(record[k], str) or not record[k].strip()
+                   for k in fields - {"schema_version"})):
+        raise Refused("SDD: invalid coordinator record schema")
+    models = {record[key].strip().casefold() for key in ("author_model", "tester_model")}
+    if (len(models) != 2 or "unknown" in models or record["red"] != "confirmed"
+            or not re.fullmatch("[0-9a-f]{64}", record["evidence_sha256"])):
+        raise Refused("SDD: independent RED evidence is incomplete")
+    if record["root"] != str(root) or record["head"] != git("rev-parse", "--verify", "HEAD"):
+        raise Refused("SDD: worktree or HEAD changed, verify independent tests again")
+    if task is not None and record["task"] != task:
+        raise Refused("SDD: coordinator record is for a different task")
+    if model is not None and record["author_model"] != model:
+        raise Refused("SDD: selected model differs from coordinator record")
+    if validate_launch is not None:
+        validate_launch(record["author_model"])
+    if any(row[:1].islower() or row.startswith("S")
+           for row in git("ls-files", "-v", "-z").split("\0")):
+        raise Refused("SDD: use a full checkout without hidden index flags")
+    if git("status", "--porcelain=v1", "--untracked-files=all", "--ignored=traditional",
+           "--ignore-submodules=none"):
+        raise Refused("SDD: worktree changed, preserve changes and recheck before writing")
+    if not dry_run:
+        # The coordinator serializes issuance. A second launcher must lose the
+        # unlink race even if it already read the same authorization.
+        try:
+            if not os.path.samestat(info, receipt.lstat()):
+                raise Refused("SDD: coordinator record changed during preflight")
+            receipt.unlink()
+            parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+        except OSError as error:
+            raise Refused("SDD: cannot consume this authorization; recheck with coordinator") from error
+
+
+def release(args):
+    repo = args.repo.resolve(strict=True)
+    env = git_environment()
 
     def git(*argv):
         return subprocess.check_output(
@@ -109,6 +210,11 @@ def finish(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     actions = parser.add_subparsers(dest="action", required=True)
+    check_write = actions.add_parser("write", allow_abbrev=False)
+    check_write.add_argument("--worktree", type=Path, required=True)
+    check_write.add_argument("--task", required=True)
+    check_write.add_argument("--model", required=True)
+    check_write.add_argument("--dry-run", action="store_true")
     check_mail = actions.add_parser("mail", allow_abbrev=False)
     check_mail.add_argument("--proofread-sha256", required=True)
     check_release = actions.add_parser("release", allow_abbrev=False)
@@ -121,7 +227,7 @@ def main():
     check_finish.add_argument("--receipt", type=Path, required=True)
     args = parser.parse_args()
     try:
-        {"mail": mail, "release": release, "finish": finish}[args.action](args)
+        {"write": write, "mail": mail, "release": release, "finish": finish}[args.action](args)
         return 0
     except Refused as error:
         print(error, file=sys.stderr)
