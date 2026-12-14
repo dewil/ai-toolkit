@@ -239,13 +239,16 @@ def release(args):
 TEXT_LIMIT = 1 << 20
 
 
-def snapshot(name):
+def snapshot(name, *, private=False):
     path = Path(name)
     if not path.is_absolute() or os.path.realpath(name, strict=True) != name:
         raise Refused("Use an absolute canonical document path without symlinks")
     with open(path, "rb", opener=lambda p, flags: os.open(
             p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as src:
         before = os.fstat(src.fileno())
+        if private and (before.st_uid != os.getuid() or before.st_nlink != 1
+                        or stat.S_IMODE(before.st_mode) != 0o600):
+            raise Refused("Expected a private owner-only record")
         if not stat.S_ISREG(before.st_mode) or before.st_size > TEXT_LIMIT:
             raise Refused("Expected a regular document up to 1 MiB")
         data = src.read(TEXT_LIMIT + 1)
@@ -278,11 +281,7 @@ def publish_once(path, data):
             pass
 
 
-def registered_text(task, planned=None):
-    """Only the project launcher supplies the identity for automatic checks."""
-    root = os.environ.get("AI_TOOLKIT_PROJECT_ROOT")
-    if root is None:
-        return None
+def project_identity(root):
     if not root or os.path.realpath(root, strict=True) != root:
         raise Refused("Check the project root")
     config = json.loads(snapshot(str(Path(root) / ".AI/project.json")),
@@ -291,24 +290,168 @@ def registered_text(task, planned=None):
     if str(uuid.UUID(str(project))) != project:
         raise Refused("Check project identity")
 
+    return project
+
+
+def private_directory(project, leaf, create):
     directory = Path.home()
     if not directory.is_absolute() or os.path.realpath(directory, strict=True) != str(directory):
         raise Refused("Check the coordinator home")
-    for part in (".local", "state", "ai-toolkit", "projects", project, "exact-text"):
+    for part in (".local", "state", "ai-toolkit", "projects", project, leaf):
         directory /= part
-        if planned is not None:
+        if create:
             directory.mkdir(mode=0o700, exist_ok=True)
         try:
             info = directory.lstat()
         except FileNotFoundError:
-            if planned is None:
+            if not create:
                 return None
             raise
         if not stat.S_ISDIR(info.st_mode):
-            raise Refused("Invalid local plan directory")
+            raise Refused("Invalid local state directory")
     if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-        raise Refused("Check private permissions on the plan directory")
+        raise Refused("Check private permissions on the state directory")
 
+    return directory
+
+
+def positive_number(value):
+    if type(value) is not int or not 1 <= value <= 10**9:
+        raise Refused("Expected a positive integer up to 1000000000")
+    return value
+
+
+def decimal_number(text):
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", text):
+        raise Refused("Use positive decimal integers")
+    return positive_number(int(text))
+
+
+def identifier(value, limit):
+    if (not isinstance(value, str) or not 0 < len(value) <= limit
+            or not value.isprintable() or value != value.strip()):
+        raise Refused("Invalid goal ID or decision reference")
+    return value
+
+
+def round_history(path, identity):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return []
+    history = json.loads(snapshot(str(path), private=True), object_pairs_hook=unique_object)
+    if (not isinstance(history, dict) or set(history) != {*identity, "schema_version", "rounds"}
+            or type(history["schema_version"]) is not int or history["schema_version"] != 1
+            or any(history[k] != v for k, v in identity.items())
+            or not isinstance(history["rounds"], list) or not history["rounds"]):
+        raise Refused("Check the original goal, review kind and history")
+    return history["rounds"]
+
+
+def decision(args, identity, number, minutes):
+    if args.approval is None:
+        return None
+    if Path(args.approval).is_relative_to(args.root):
+        raise Refused("Keep the decision outside the project")
+    record = json.loads(snapshot(args.approval, private=True), object_pairs_hook=unique_object)
+    expected = dict(identity, source="user", round=number, candidate=args.candidate,
+                    estimate_minutes=minutes)
+    if (not isinstance(record, dict) or set(record) != {*expected, "decision_ref"}
+            or type(record["round"]) is not int
+            or type(record["estimate_minutes"]) is not type(minutes)
+            or any(record[k] != v for k, v in expected.items())):
+        raise Refused("A separate user decision for this round and candidate is required")
+    return identifier(record["decision_ref"], 1024)
+
+
+def check_rounds(kind, rounds):
+    """Replay the same policy for stored entries and the proposed reservation."""
+    limit = 4 if kind == "sdd" else 2
+    references = set()
+    baseline = approved = None
+    for index, row in enumerate(rounds, 1):
+        if (not isinstance(row, dict) or set(row) != {"candidate", "estimate_minutes", "decision_ref"}
+                or not isinstance(row["candidate"], str)
+                or not re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", row["candidate"])):
+            raise Refused("Expected a complete candidate hash in each review round")
+        minutes = row["estimate_minutes"]
+        if minutes is not None:
+            positive_number(minutes)
+        if index == 1:
+            baseline = approved = minutes
+        if (minutes is None) != (baseline is None):
+            raise Refused("Keep estimates consistent with the first review")
+        growth = minutes is not None and 2 * minutes > 3 * baseline and minutes > approved
+        ref = row["decision_ref"]
+        if index > limit or growth:
+            if ref is None:
+                raise Refused("Stop: review limit or estimate exceeded; request a user decision")
+            if identifier(ref, 1024) in references:
+                raise Refused("A previous user decision cannot authorize another round")
+            references.add(ref)
+            if growth:
+                approved = minutes
+        elif ref is not None:
+            raise Refused("Unexpected decision for a round within budget")
+
+
+def review_round(args):
+    import fcntl
+
+    if os.environ.get("AI_TOOLKIT_PROJECT_ROOT", args.root) != args.root:
+        raise Refused("Use the project selected by the launcher")
+    project = project_identity(args.root)
+    goal = identifier(args.goal, 256)
+    number = decimal_number(args.round)
+    minutes = decimal_number(args.estimate_minutes) if args.estimate_minutes is not None else None
+    identity = dict(project_id=project, goal=goal, kind=args.kind)
+    ref = decision(args, identity, number, minutes)
+    if (Path.home() / ".local/state/ai-toolkit/projects" / project / "review-rounds").is_relative_to(args.root):
+        raise Refused("Keep the review history outside the project")
+    directory = private_directory(project, "review-rounds", not args.dry_run)
+    filename = hashlib.sha256(goal.encode()).hexdigest() + ".json"
+    fd = None
+    try:
+        rounds = []
+        if directory is not None:
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise Refused("Unsafe review directory")
+            fcntl.flock(fd, (fcntl.LOCK_SH if args.dry_run else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+            rounds = round_history(directory / filename, identity)
+        if number != len(rounds) + 1:
+            raise Refused(f"Expected review round {len(rounds) + 1}")
+        rounds.append(dict(candidate=args.candidate, estimate_minutes=minutes, decision_ref=ref))
+        check_rounds(args.kind, rounds)
+        raw = json.dumps(dict(identity, schema_version=1, rounds=rounds)).encode()
+        if len(raw) > TEXT_LIMIT:
+            raise Refused("Review history too large")
+        if not args.dry_run:
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
+                try:
+                    tmp.write(raw)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                    os.replace(tmp.name, directory / filename)
+                    os.fsync(fd)
+                finally:
+                    Path(tmp.name).unlink(missing_ok=True)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    print(json.dumps(dict(goal=goal, kind=args.kind, round=number, dry_run=args.dry_run)))
+
+
+def registered_text(task, planned=None):
+    """Only the project launcher supplies the identity for automatic checks."""
+    root = os.environ.get("AI_TOOLKIT_PROJECT_ROOT")
+    if root is None:
+        return None
+    project = project_identity(root)
+    directory = private_directory(project, "exact-text", planned is not None)
+    if directory is None:
+        return None
     path = directory / (hashlib.sha256(task.encode()).hexdigest() + ".json")
     if planned is not None:
         name, pin = planned
@@ -414,6 +557,15 @@ def finish(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     actions = parser.add_subparsers(dest="action", required=True)
+    check_round = actions.add_parser("review-round", allow_abbrev=False)
+    check_round.add_argument("--root", required=True)
+    check_round.add_argument("--goal", required=True)
+    check_round.add_argument("--kind", choices=("sdd", "review"), required=True)
+    check_round.add_argument("--round", required=True)
+    check_round.add_argument("--candidate", required=True)
+    check_round.add_argument("--estimate-minutes")
+    check_round.add_argument("--approval")
+    check_round.add_argument("--dry-run", action="store_true")
     check_write = actions.add_parser("write", allow_abbrev=False)
     check_write.add_argument("--worktree", type=Path, required=True)
     check_write.add_argument("--task", required=True)
@@ -439,7 +591,7 @@ def main():
     args = parser.parse_args()
     try:
         {"write": write, "mail": mail, "release": release, "finish": finish,
-         "plan-text": plan_text}[args.action](args)
+         "plan-text": plan_text, "review-round": review_round}[args.action](args)
         return 0
     except Refused as error:
         print(error, file=sys.stderr)

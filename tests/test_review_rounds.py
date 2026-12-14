@@ -150,5 +150,40 @@ class ReviewRounds(unittest.TestCase):
         self.ok(self.go(1), 1)
         self.ok(self.invoke(n=2, env={**self.env, "AI_TOOLKIT_PROJECT_ROOT": str(self.root)}), 2)
 
+    def test_decision_is_consumed_only_on_real_start(self):
+        for n in (1, 2):
+            self.ok(self.go(n, "review"), n, "review")
+        approval = self.appr()
+        raw = self.hist().read_bytes()
+        for _ in range(2):
+            self.ok(self.go(3, "review", a=approval, dry=True), 3, "review", dry=True)
+            self.assertEqual(self.hist().read_bytes(), raw)
+        self.ok(self.go(3, "review", a=approval), 3, "review")
+        self.bad(self.go(3, "review", a=approval))
+
+    def test_same_goal_different_project_and_broken_history(self):
+        self.ok(self.go(1), 1)
+        other = self.mkroot("independent", str(uuid.uuid4()))
+        self.ok(self.invoke(root=other), 1)
+        history = self.hist()
+        data = json.loads(history.read_bytes())
+        for entry in ({"estimate_minutes": True}, {"candidate": "broken"}, {"decision_ref": "bad"}):
+            changed = dict(data, rounds=[dict(data["rounds"][0], **entry)])
+            history.write_text(json.dumps(changed))
+            self.bad(self.go(2))
+            self.assertEqual(json.loads(history.read_bytes()), changed)
+        backup = history.rename(self.tmp / "original")
+        history.symlink_to(backup)
+        self.bad(self.go(2))
+        self.assertTrue(history.is_symlink())
+
+    def test_total_growth_is_not_compared_to_previous_round(self):
+        for n, estimate in enumerate((1080, 1300, 1600), 1):
+            self.ok(self.go(n, est=estimate), n)
+        self.bad(self.go(4, est=1621))
+        self.ok(self.go(4, est=1620), 4)
+        self.bad(self.go(5, est=1620))
+        self.bad(self.go(5, est=6300, a=self.appr(kind="sdd", n=5, est=1620)))
+
 if __name__ == "__main__":
     unittest.main()
