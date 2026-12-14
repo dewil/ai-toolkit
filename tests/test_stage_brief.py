@@ -249,6 +249,48 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(self.state(self.submit(retry=True)), "pending")
         self.assertEqual(len(self.sends()), 1)
 
+    def test_receive_after_uncertain_rename(self):
+        self.assertEqual(self.state(self.submit()), "pending")
+        program = """
+import os, stat, sys, runpy
+sync, replace = os.fsync, os.replace
+fail = sys.argv[1] == "persistent"
+def rename(*args, **kwargs):
+    global fail
+    replace(*args, **kwargs)
+    fail = True
+def check(fd):
+    if fail and stat.S_ISDIR(os.fstat(fd).st_mode):
+        raise OSError("synthetic directory failure")
+    sync(fd)
+os.replace, os.fsync = rename, check
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        env = dict(HOME=str(self.home), PATH=str(self.bin), FAKE_HC=str(self.fake),
+                   HC_TERMINAL_ID=self.term)
+        _, raw, digest = self.pkg()
+
+        def refused(mode, *args, data=None):
+            r = subprocess.run([sys.executable, "-B", "-c", program, mode, SCRIPT, *args],
+                               input=data, capture_output=True, env=env, timeout=30)
+            self.assertEqual((r.returncode, r.stdout), (2, b""))
+            self.assertNotIn(b"Traceback", r.stderr)
+
+        receive = ["receive", "--root", self.root["b"], "--id", self.sid,
+                   "--revision", "1", "--sha256", digest]
+        refused("after-rename", *receive)
+        record = self.home / ".local/state/ai-toolkit/portfolio-v1" / (self.sid + ".json")
+        self.assertEqual(json.loads(record.read_bytes())["received"], raw.decode())
+        refused("persistent", *receive)
+        refused("persistent", "status", "--root", self.root["a"], "--id", self.sid)
+        for flags in ([], ["--retry"]):
+            refused("persistent", "submit", "--root", self.root["a"],
+                    "--approved-sha256", digest, *flags, data=raw)
+        self.assertEqual(self.receive().returncode, 0)
+        self.assertEqual(self.state(self.status()), "received")
+        self.assertEqual(len(self.sends()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -171,6 +171,9 @@ def handle(args, owner, sid, raw, target, folder, fd):
     path = folder / (sid + ".json")
     if os.path.lexists(path):
         row = load(path, sid)
+        # A previous rename may be visible even though its directory sync failed.
+        # Confirm it under the same lock before returning or advancing any state.
+        os.fsync(fd)
     else:
         require(args.cmd == "submit" and not args.retry)
         row = dict(schema_version=1, sender=owner, recipient=target[0], received=None, pending=None)
@@ -212,8 +215,6 @@ def handle(args, owner, sid, raw, target, folder, fd):
         except SyncUncertain:
             return 3, info
     try:
-        if args.retry:
-            os.fsync(fd)
         verify_terminal(sender, target)
         # No client text, file path, project identity or commands in the terminal.
         notice = f"[stage-brief v1] id={sid} revision={info['revision']} sha256={info['sha256']}"
