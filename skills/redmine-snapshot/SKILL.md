@@ -5,6 +5,8 @@ description: "Настроить или починить локальное зе
 
 # redmine-snapshot
 
+Перед задачей и запуском сверь [маршрут](../../rules/model-routing.md) со свежим MODELS. Он выше дефолтов и не расширяет права или доступ к данным.
+
 Скилл для первой настройки или починки локального snapshot открытых задач из Redmine через REST API. Пара скриптов держит зеркало задач команды на диске - для расчета дельт, вставки сводки в дейлики и работы без живого доступа к web-UI.
 
 Скрипты-эталоны лежат в каноне в `scripts/redmine-snapshot.py` и `scripts/redmine-deltas.py` (top-level папка `scripts/`, не внутри папки скилла). `.AI` bootstrap типа management копирует их в `scripts/` в корне проекта - оттуда же, где их ожидает запуск (`python3 scripts/redmine-snapshot.py`).
@@ -139,7 +141,3 @@ python3 scripts/redmine-deltas.py
 - `scripts/redmine-deltas.py` в корне проекта - расчет дельт между текущим и предыдущим snapshot для блока в дейликах.
 - `~/.config/redmine-snapshot/auth.json` - локальные credentials на устройство (redmine_url, api_key, use_curl). Не в проекте.
 - `.redmine-snapshot.json` в корне проекта - проектные указатели `{tasks_root, project_id, users}`. Не секрет.
-
-## Модель и текущие назначения
-
-Перед новым заданием и запуском применяй [маршрутизацию моделей](../../rules/model-routing.md): свежий MODELS выше канонического дефолта. Границы данных и полномочий этого навыка сохраняются.

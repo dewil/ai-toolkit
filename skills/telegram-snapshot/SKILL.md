@@ -5,6 +5,8 @@ description: "Настроить или починить инкрементал�
 
 # telegram-snapshot
 
+Перед задачей и запуском сверь [маршрут](../../rules/model-routing.md) со свежим MODELS. Он выше дефолтов и не расширяет права или доступ к данным.
+
 Скилл для первой настройки или починки автоматизированного pull Telegram-чатов проекта через Telethon. Фиксирует **накопленный опыт по граблям**, на которые натыкаешься в первый раз.
 
 Скрипты-эталоны лежат в каноне в `scripts/telegram-snapshot.py` и `scripts/telegram-deltas.py` (top-level папка `scripts/`, не внутри папки скилла). `.AI` bootstrap типа management копирует их в `scripts/` в корне проекта - оттуда же, где их ожидает скилл при запуске (`python3 scripts/telegram-snapshot.py`). В эталонной версии уже есть `iter_dialogs()` прогрев (см. шаг 5).
@@ -337,7 +339,3 @@ sqlite3.OperationalError: database is locked
 - `~/.cache/telegram-snapshot/media/<chat_id>/` - локальный несинкаемый кэш вложений (срок хранения см. в разделе «Медиа-кэш»).
 - `~/.config/telegram-snapshot/auth.json` - локальные credentials на устройство (не в проекте).
 - `.telegram-snapshot.json` в корне проекта - проектная карта `{label: chat_id}` (или `{label: {id, topic_id}}` для фильтрации форум-чата по теме).
-
-## Модель и текущие назначения
-
-Перед новым заданием и запуском применяй [маршрутизацию моделей](../../rules/model-routing.md): свежий MODELS выше канонического дефолта. Границы данных и полномочий этого навыка сохраняются.

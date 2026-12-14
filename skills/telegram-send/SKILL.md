@@ -5,6 +5,8 @@ description: "Отправить сообщение в Telegram-чат от им
 
 # telegram-send
 
+Перед задачей и запуском сверь [маршрут](../../rules/model-routing.md) со свежим MODELS. Он выше дефолтов и не расширяет права или доступ к данным.
+
 Скилл для отправки сообщения в Telegram-чат проекта **от имени пользователя**. Личка и группа отправляются одинаково. Скрипт-эталон - `scripts/telegram-send.py` (top-level папка `scripts/` в корне проекта). В direct-режиме авторизация общая с `telegram-snapshot` (`~/.config/telegram-snapshot/auth.json` + `.session`). В owner-режиме клиент работает только с локальным спулом. Адресаты берутся из `.telegram-snapshot.json`.
 
 ## Когда применять
@@ -189,7 +191,3 @@ python3 scripts/telegram-send-one.py <chat_id> <expected_username> \
 - `.telegram-snapshot.json` в корне проекта - справочник адресатов `{label: chat_id}` (общий со snapshot/deltas).
 - `~/.config/telegram-snapshot/auth.json` + `.session` - общая авторизация на устройство.
 - Скилл `telegram-snapshot` - первичная настройка авторизации и подключение чатов в конфиг.
-
-## Модель и текущие назначения
-
-Перед новым заданием и запуском применяй [маршрутизацию моделей](../../rules/model-routing.md): свежий MODELS выше канонического дефолта. Границы данных и полномочий этого навыка сохраняются.
