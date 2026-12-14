@@ -169,6 +169,54 @@ class StageBriefTest(unittest.TestCase):
         self.assertEqual(self.state(self.status(), 2), "pending")
 
 
+    def test_no_route_no_notification(self):
+        (self.home / ".config/ai-toolkit/portfolio" / (self.pid["a"] + ".json")).unlink()
+        self.assertEqual(self.submit().returncode, 2)
+        self.assertFalse((self.home / ".local").exists())
+        self.assertEqual(self.sends(), [])
+
+    def test_reject_unaccepted_or_sensitive_content(self):
+        packet, raw, _ = self.pkg()
+        invalid = [dict(accepted=False), dict(accepted=1), dict(schema_version=True),
+                   dict(event="pr"), dict(event="PASS"), dict(publication="allowed"),
+                   dict(date="2026-02-30"), dict(revision=True), dict(stage=" "),
+                   dict(basis="name@example.invalid"), dict(others="/private/file"),
+                   dict(risk="token=example"), dict(personal="a\nb"), dict(log="raw")]
+        samples = [json.dumps(dict(packet, **x)).encode() for x in invalid]
+        samples += [raw[:-1] + b', "stage":"duplicate"}', raw + b' ' * 16384]
+        for body in samples:
+            r = self.submit(raw=body, sha=hashlib.sha256(body).hexdigest())
+            self.assertEqual((r.returncode, r.stdout), (2, b""))
+            self.assertNotIn(MARK.encode(), r.stderr)
+        self.assertEqual(self.sends(), [])
+
+    def test_conflict_and_revocation(self):
+        self.assertEqual(self.submit().returncode, 0)
+        record = self.home / ".local/state/ai-toolkit/portfolio-v1" / (self.sid + ".json")
+        before = record.read_bytes()
+        new = json.dumps(dict(self.pkg()[0], result="Other")).encode()
+        self.assertEqual(self.submit(raw=new, sha=hashlib.sha256(new).hexdigest()).returncode, 2)
+        self.assertEqual(self.run_cli("receive", "--root", self.root["a"], "--id", self.sid,
+                         "--revision", "1", "--sha256", self.pkg()[2], term=self.term).returncode, 2)
+        self.set_route(False)
+        self.assertEqual(self.submit(retry=True).returncode, 2)
+        self.assertEqual(record.read_bytes(), before)
+        self.assertEqual(len(self.sends()), 1)
+
+    def test_concurrent_submit_and_amendment(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(2) as pool:
+            outcomes = list(pool.map(lambda _: self.submit(), range(2)))
+        self.assertEqual([self.state(r) for r in outcomes], ["pending", "pending"])
+        self.assertEqual(len(self.sends()), 1)
+        self.assertEqual(self.receive().returncode, 0)
+        self.assertEqual(self.state(self.submit(2), 2), "pending")
+        self.assertEqual(self.receive(2).returncode, 0)
+        self.assertEqual(self.receive().returncode, 2)
+        self.assertEqual(self.state(self.status(), 2), "received")
+        self.assertEqual(len(self.sends()), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
 

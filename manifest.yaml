@@ -108,6 +108,8 @@ universal:
   - scripts/chrome-cookies.py           # бэкап/восстановление кук браузерной сессии через CDP (дамп - секрет, см. secrets-handling)
 
 coding:
+  - rules/stage-portfolio.md           # добровольная передача принятого этапа в HR
+  - scripts/stage-brief.py             # локальная доставка обезличенной записи
   - skills/sdd/SKILL.md                # начать или продолжить SDD по общей задаче, спеке и независимой сверке
   - rules/karpathy-guidelines.md        # снижение типовых LLM-ошибок в коде (простота, хирургичность)
   - rules/tests-coverage.md             # покрытие тестами, goal-driven проверка
