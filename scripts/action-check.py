@@ -554,8 +554,16 @@ def finish(args):
     print(json.dumps(result))
 
 
+class ActionParser(argparse.ArgumentParser):
+    def error(self, message):
+        # Both subparser errors and leftover arguments can echo sensitive paths.
+        if sys.argv[1:2] == ["review-round"]:
+            self.exit(2, "review-round: invalid arguments; use review-round --help\n")
+        super().error(message)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser = ActionParser(description=__doc__, allow_abbrev=False)
     actions = parser.add_subparsers(dest="action", required=True)
     check_round = actions.add_parser("review-round", allow_abbrev=False)
     check_round.add_argument("--root", required=True)

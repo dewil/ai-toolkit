@@ -185,5 +185,12 @@ class ReviewRounds(unittest.TestCase):
         self.bad(self.go(5, est=1620))
         self.bad(self.go(5, est=6300, a=self.appr(kind="sdd", n=5, est=1620)))
 
+    def test_parser_never_echoes_private_arguments(self):
+        path = str(self.tmp / "SECRET-REF.json")
+        self.bad(self.invoke(kind=path))
+        self.bad(self.invoke(x=["--unexpected", path]))
+        self.bad(self.invoke(x=["--approval", path, "--unknown", path]))
+
+
 if __name__ == "__main__":
     unittest.main()
