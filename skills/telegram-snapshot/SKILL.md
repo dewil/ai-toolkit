@@ -13,7 +13,9 @@ description: "Настроить или починить инкрементал�
 
 ## Owner-режим
 
-Сначала проверь поля `owner_config`/`owner_root` в `.telegram-snapshot.json`. При наличии одного из них snapshot и pull-one отправляют локальные refresh/checkpoint-заявки владельцу сессии; auth/Telethon у клиента не нужны. Без полей сохраняется direct по инструкции ниже. Флаги `--owner-config PATH`/`--owner-root PATH` доступны обоим скриптам и целиком заменяют проектный источник, даже если в нем были оба поля. Оба поля в выбранном источнике, пустое значение или битый конфиг дают `INVALID_CONFIG/2`.
+[Перевод клиента с direct на owner](../../docs/telegram-session-owner.md#перевод-клиента-с-direct-на-owner). В установленном проекте возьми `docs/telegram-session-owner.md` из закреплённого HTTPS-источника `source.base` в `.AI/canon/canon.state.json` или из того же предоставленного снимка. Сверь версию клиента с работающим шлюзом. При отказе `DIRECT_DISABLED` запроси разрешённый маршрут, не меняй маркер.
+
+Сначала проверь поля `owner_config`/`owner_root` в `.telegram-snapshot.json`. При наличии одного из них snapshot и pull-one отправляют локальные refresh/checkpoint-заявки владельцу сессии; auth/Telethon у клиента не нужны. Без маршрута direct по инструкции ниже допустим только при отдельном разрешении и отсутствии запрета. Флаги `--owner-config PATH`/`--owner-root PATH` доступны обоим скриптам и целиком заменяют проектный источник, даже если в нем были оба поля. Оба поля в выбранном источнике, пустое значение или битый конфиг дают `INVALID_CONFIG/2`.
 
 Owner обслуживает один account и заранее зарегистрированные destinations. Snapshot выбирает account из каждой записи chats (короткая запись означает default), pull-one - из `--account`. Pull-one сопоставляет account/chat_id/абсолютный путь назначения; незарегистрированный путь дает `DESTINATION_NOT_REGISTERED/2` с next_step регистрации. Флаг `--no-media` у pull-one управляет только direct; в owner-режиме media/cache/TTL берутся из зарегистрированного project_config, фильтр topic_id ограничивает отчет, подписка остается на весь peer. `telegram-deltas.py` всегда читает файлы и не подключается к Telegram.
 
