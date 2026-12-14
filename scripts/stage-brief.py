@@ -122,6 +122,10 @@ def queue(create):
     return path
 
 
+class SyncUncertain(OSError):
+    """The new state is visible, but persistence has not been confirmed."""
+
+
 def save(path, record, fd):
     # Keep the original JSON bytes, including whitespace, for digest verification.
     data = json.dumps(record, ensure_ascii=False).encode()
@@ -132,7 +136,10 @@ def save(path, record, fd):
             out.flush()
             os.fsync(out.fileno())
             os.replace(out.name, path)
-            os.fsync(fd)
+            try:
+                os.fsync(fd)
+            except OSError as error:
+                raise SyncUncertain() from error
         finally:
             Path(out.name).unlink(missing_ok=True)
 
@@ -200,8 +207,13 @@ def handle(args, owner, sid, raw, target, folder, fd):
         require(info["revision"] == last + 1)
         verify_terminal(sender, target)
         row["pending"] = text
-        save(path, row, fd)
+        try:
+            save(path, row, fd)
+        except SyncUncertain:
+            return 3, info
     try:
+        if args.retry:
+            os.fsync(fd)
         verify_terminal(sender, target)
         # No client text, file path, project identity or commands in the terminal.
         notice = f"[stage-brief v1] id={sid} revision={info['revision']} sha256={info['sha256']}"

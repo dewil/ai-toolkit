@@ -217,6 +217,39 @@ class StageBriefTest(unittest.TestCase):
         self.assertEqual(len(self.sends()), 2)
 
 
+    def test_deep_input_is_refused_without_traceback(self):
+        raw = b'{"a":' + b"[" * 1500 + b"]" * 1500 + b"}"
+        r = self.submit(raw=raw, sha=hashlib.sha256(raw).hexdigest())
+        self.assertEqual((r.returncode, r.stdout), (2, b""))
+        self.assertNotIn(b"Traceback", r.stderr)
+        self.assertEqual(self.sends(), [])
+
+    def test_directory_sync_error_after_reserve(self):
+        # Fail only the directory sync after the atomic rename, with no production hook.
+        program = """
+import os, stat, sys, runpy
+real = os.fsync
+def sync(fd):
+    if stat.S_ISDIR(os.fstat(fd).st_mode):
+        raise OSError("synthetic directory failure")
+    real(fd)
+os.fsync = sync
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        _, raw, digest = self.pkg()
+        env = dict(HOME=str(self.home), PATH=str(self.bin), FAKE_HC=str(self.fake))
+        r = subprocess.run([sys.executable, "-B", "-c", program, str(SCRIPT), "submit",
+                            "--root", str(self.root["a"]), "--approved-sha256", digest],
+                           input=raw, env=env, capture_output=True, timeout=30)
+        self.assertEqual(self.state(self.status()), "pending")
+        self.assertEqual(self.sends(), [])
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual(json.loads(r.stdout), json.loads(self.status().stdout))
+        self.assertEqual(self.state(self.submit(retry=True)), "pending")
+        self.assertEqual(len(self.sends()), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
 
