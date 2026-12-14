@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Coordinator checks for write access, mail, release and task completion."""
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
@@ -156,6 +157,18 @@ def check_sdd_write(root, common, *, dry_run, task=None, model=None, validate_la
             raise Refused("SDD: cannot consume this authorization; recheck with coordinator") from error
 
 
+def check_models(record):
+    authors = record["authors"]
+    if not isinstance(authors, list) or not authors:
+        raise Refused("Identify all significant authors, including test authors")
+    models = set()
+    for model in [*authors, record["reviewer"]]:
+        if (not isinstance(model, str) or not model or model != model.strip()
+                or not model.isprintable() or model.casefold() in models or model.casefold() == "unknown"):
+            raise Refused("Expected distinct known authors and an independent reviewer")
+        models.add(model.casefold())
+
+
 def check_review_receipt(args, repo, head, changed):
     """Check a trusted coordinator's attestation, not its provenance."""
     name = args.review_receipt
@@ -169,16 +182,7 @@ def check_review_receipt(args, repo, head, changed):
             or record["verdict"] != "PASS"):
         raise Refused("Expected a passing review for this base and candidate")
 
-    authors = record["authors"]
-    if not isinstance(authors, list) or not authors:
-        raise Refused("Identify all significant authors, including test authors")
-    models = set()
-    for model in [*authors, record["reviewer"]]:
-        if (not isinstance(model, str) or not model or model != model.strip()
-                or not model.isprintable() or model.casefold() in models or model.casefold() == "unknown"):
-            raise Refused("Expected distinct known authors and an independent reviewer")
-        models.add(model.casefold())
-
+    check_models(record)
     paths = record["paths"]
     if not isinstance(paths, list) or not paths or not all(isinstance(p, str) for p in paths):
         raise Refused("Missing reviewed paths")
@@ -200,30 +204,22 @@ def release_changes(git, base, head):
         if git("rev-list", "--parents", "-n", "1", head) != head.encode():
             raise Refused("ROOT requires a parentless commit")
         return git("ls-tree", "-r", "--name-only", "-z", head)
-    if (base == head or not re.fullmatch("[0-9a-f]{%d}" % len(head), base)
-            or git("rev-parse", "--verify", base + "^{commit}") != base.encode()):
-        raise Refused("Select a full ancestor commit as the review base")
-    git("merge-base", "--is-ancestor", base, head)
+    require_ancestor(git, base, head)
     return git("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
                "--ignore-submodules=none", "--name-only", "-z", base, head, "--")
 
 
 def release(args):
     repo = args.repo.resolve(strict=True)
-    env = git_environment()
-    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
-
-    def git(*argv):
-        return subprocess.check_output(
-            ["git", "-c", "core.fsmonitor=false", "-C", str(repo), *argv],
-            env=env, stderr=subprocess.PIPE, timeout=20,
-        ).rstrip(b"\n")
-
-    if os.fsdecode(git("rev-parse", "--show-toplevel")) != str(repo):
-        raise Refused("Select the repository root")
+    git = git_reader(repo)
     head = git("rev-parse", "--verify", "HEAD").decode("ascii")
     if args.reviewed != head or args.tested != head:
         raise Refused("Verify tests and review for the exact release commit")
+    if args.pr_head is not None or args.integration_tree is not None:
+        parents = git("rev-list", "--parents", "-n", "1", head).decode().split()
+        tree = git("rev-parse", "--verify", head + "^{tree}").decode()
+        if parents != [head, args.base, args.pr_head] or tree != args.integration_tree:
+            raise Refused("Merge parents or integration tree changed")
     changed = release_changes(git, args.base, head)
     check_review_receipt(args, repo, head, changed)
     if any(row[:1].islower() or row.startswith(b"S")
@@ -341,10 +337,12 @@ def round_history(path, identity):
         return []
     history = json.loads(snapshot(str(path), private=True), object_pairs_hook=unique_object)
     if (not isinstance(history, dict) or set(history) != {*identity, "schema_version", "rounds"}
-            or type(history["schema_version"]) is not int or history["schema_version"] != 1
+            or type(history["schema_version"]) is not int or history["schema_version"] not in (1, 2)
             or any(history[k] != v for k, v in identity.items())
             or not isinstance(history["rounds"], list) or not history["rounds"]):
         raise Refused("Check the original goal, review kind and history")
+    if check_tracking(history["rounds"]) != history["schema_version"]:
+        raise Refused("Review history version mismatch")
     return history["rounds"]
 
 
@@ -370,8 +368,7 @@ def check_rounds(kind, rounds):
     references = set()
     baseline = approved = None
     for index, row in enumerate(rounds, 1):
-        if (not isinstance(row, dict) or set(row) != {"candidate", "estimate_minutes", "decision_ref"}
-                or not isinstance(row["candidate"], str)
+        if (not isinstance(row["candidate"], str)
                 or not re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", row["candidate"])):
             raise Refused("Expected a complete candidate hash in each review round")
         minutes = row["estimate_minutes"]
@@ -395,52 +392,361 @@ def check_rounds(kind, rounds):
             raise Refused("Unexpected decision for a round within budget")
 
 
-def review_round(args):
+def exact_keys(obj, names):
+    if not isinstance(obj, dict) or set(obj) != set(names):
+        raise Refused("Unexpected JSON fields")
+
+
+def digest(value, *, git=False):
+    pattern = r"[0-9a-f]{40}(?:[0-9a-f]{24})?" if git else r"[0-9a-f]{64}"
+    if not isinstance(value, str) or not re.fullmatch(pattern, value):
+        raise Refused("Invalid revision or digest")
+    return value
+
+
+TRACKED = {"request_id", "actor", "state", "evidence_sha256"}
+PART_RESULTS = ("PASS", "NEEDS_FIX")
+
+
+def check_tracking(rows):
+    seen = set()
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise Refused("Invalid history record")
+        fields = {"candidate", "estimate_minutes", "decision_ref"}
+        if "request_id" not in row:
+            exact_keys(row, fields)
+            if seen:
+                raise Refused("Use a tracked review for this goal")
+            continue
+        exact_keys(row, fields | TRACKED | ({"parts"} if "parts" in row else set()))
+        key = identifier(row["request_id"], 256)
+        identifier(row["actor"], 256)
+        if key in seen:
+            raise Refused("Duplicate request; consult review-status")
+        seen.add(key)
+        state = row["state"]
+        if state == "reserved":
+            if i != len(rows) - 1 or row["evidence_sha256"] is not None:
+                raise Refused("Resolve the pending review before another launch")
+        else:
+            if state not in (*PART_RESULTS, "ABORTED"):
+                raise Refused("Unknown review outcome")
+            digest(row["evidence_sha256"])
+        if "parts" in row:
+            parts = row["parts"]
+            if not isinstance(parts, dict) or not 1 <= len(parts) <= 128:
+                raise Refused("Invalid review parts")
+            for part, result in parts.items():
+                identifier(part, 256)
+                if result is not None:
+                    exact_keys(result, ("verdict", "evidence_sha256"))
+                    if result["verdict"] not in PART_RESULTS:
+                        raise Refused("Invalid part outcome")
+                    digest(result["evidence_sha256"])
+                if state in PART_RESULTS and (result is None or
+                        (state == "PASS" and result["verdict"] != "PASS")):
+                    raise Refused("Review all parts before the integrated verdict")
+    return 2 if seen else 1
+
+
+def store_rounds(directory, fd, path, identity, rounds):
+    version = check_tracking(rounds)
+    check_rounds(identity["kind"], rounds)
+    raw = json.dumps(dict(identity, schema_version=version, rounds=rounds)).encode()
+    if len(raw) > TEXT_LIMIT:
+        raise Refused("Review history too large")
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
+        try:
+            tmp.write(raw)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(tmp.name, path)
+            os.fsync(fd)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+@contextmanager
+def locked_history(args, goal, write=False):
     import fcntl
 
     if os.environ.get("AI_TOOLKIT_PROJECT_ROOT", args.root) != args.root:
         raise Refused("Use the project selected by the launcher")
     project = project_identity(args.root)
-    goal = identifier(args.goal, 256)
-    number = decimal_number(args.round)
-    minutes = decimal_number(args.estimate_minutes) if args.estimate_minutes is not None else None
-    identity = dict(project_id=project, goal=goal, kind=args.kind)
-    ref = decision(args, identity, number, minutes)
+    identity = dict(project_id=project, goal=identifier(goal, 256), kind=args.kind)
     if (Path.home() / ".local/state/ai-toolkit/projects" / project / "review-rounds").is_relative_to(args.root):
         raise Refused("Keep the review history outside the project")
-    directory = private_directory(project, "review-rounds", not args.dry_run)
-    filename = hashlib.sha256(goal.encode()).hexdigest() + ".json"
-    fd = None
+    directory = private_directory(project, "review-rounds", write)
+    if directory is None:
+        yield identity, []
+        return
+    path = directory / (hashlib.sha256(goal.encode()).hexdigest() + ".json")
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        rounds = []
-        if directory is not None:
-            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            info = os.fstat(fd)
-            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-                raise Refused("Unsafe review directory")
-            fcntl.flock(fd, (fcntl.LOCK_SH if args.dry_run else fcntl.LOCK_EX) | fcntl.LOCK_NB)
-            rounds = round_history(directory / filename, identity)
-        if number != len(rounds) + 1:
-            raise Refused(f"Expected review round {len(rounds) + 1}")
-        rounds.append(dict(candidate=args.candidate, estimate_minutes=minutes, decision_ref=ref))
-        check_rounds(args.kind, rounds)
-        raw = json.dumps(dict(identity, schema_version=1, rounds=rounds)).encode()
-        if len(raw) > TEXT_LIMIT:
-            raise Refused("Review history too large")
-        if not args.dry_run:
-            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
-                try:
-                    tmp.write(raw)
-                    tmp.flush()
-                    os.fsync(tmp.fileno())
-                    os.replace(tmp.name, directory / filename)
-                    os.fsync(fd)
-                finally:
-                    Path(tmp.name).unlink(missing_ok=True)
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise Refused("Unsafe review directory")
+        fcntl.flock(fd, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        rows = round_history(path, identity)
+        check_rounds(args.kind, rows)
+        original = json.dumps(rows) if write else None
+        yield identity, rows
+        if write and json.dumps(rows) != original:
+            store_rounds(directory, fd, path, identity, rows)
     finally:
-        if fd is not None:
-            os.close(fd)
-    print(json.dumps(dict(goal=goal, kind=args.kind, round=number, dry_run=args.dry_run)))
+        os.close(fd)
+
+
+def review_round(args):
+    number = decimal_number(args.round)
+    minutes = decimal_number(args.estimate_minutes) if args.estimate_minutes is not None else None
+    if (args.actor is None) != (args.request_id is None) or (args.part and args.actor is None):
+        raise Refused("Specify both request ID and actor for tracked reviews")
+    output = dict(goal=args.goal, kind=args.kind, round=number, dry_run=args.dry_run)
+    with locked_history(args, args.goal, not args.dry_run) as (identity, rows):
+        if number != len(rows) + 1:
+            raise Refused(f"Expected review round {len(rows) + 1}")
+        row = dict(candidate=args.candidate, estimate_minutes=minutes,
+                   decision_ref=decision(args, identity, number, minutes))
+        if args.request_id is not None:
+            tracked = dict(request_id=args.request_id, actor=args.actor,
+                           candidate=args.candidate, state="reserved")
+            output.update(tracked)
+            row.update(tracked, evidence_sha256=None)
+            if args.part:
+                if len(set(args.part)) != len(args.part):
+                    raise Refused("Duplicate part")
+                row["parts"] = dict.fromkeys(args.part)
+        rows.append(row)
+        check_tracking(rows)
+        check_rounds(args.kind, rows)
+    print(json.dumps(output))
+
+
+def finish_request(args, number, row):
+    if number != decimal_number(args.round) or row["candidate"] != args.candidate:
+        raise Refused("Review identity mismatch")
+    evidence = digest(args.evidence_sha256)
+    if args.part is not None:
+        if (row["state"] != "reserved" or args.part not in row.get("parts", {})
+                or args.verdict not in PART_RESULTS):
+            raise Refused("Invalid or closed review part")
+        result = dict(verdict=args.verdict, evidence_sha256=evidence)
+        if row["parts"][args.part] not in (None, result):
+            raise Refused("Part already recorded")
+        row["parts"][args.part] = result
+    elif row["state"] == "reserved":
+        row.update(state=args.verdict, evidence_sha256=evidence)
+    elif (row["state"], row["evidence_sha256"]) != (args.verdict, evidence):
+        raise Refused("Review already closed")
+
+
+def review_request(args):
+    write = args.action == "review-finish"
+    request = identifier(args.request_id, 256)
+    with locked_history(args, args.goal, write) as (_, rows):
+        for number, row in enumerate(rows, 1):
+            if row.get("request_id") == request:
+                if write:
+                    finish_request(args, number, row)
+                result = dict(goal=args.goal, kind=args.kind, round=number,
+                              candidate=row["candidate"])
+                result.update({k: row[k] for k in TRACKED})
+                if "parts" in row:
+                    result["parts"] = row["parts"]
+                break
+        else:
+            raise Refused("Unknown review request")
+    print(json.dumps(result, sort_keys=True))
+
+
+def read_json(name):
+    raw = snapshot(name)
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object), raw
+
+
+def review_manifest(name):
+    doc, _ = read_json(name)
+    exact_keys(doc, ("schema_version", "project_id", "goal_id", "criteria_sha256", "target", "repos"))
+    if (type(doc["schema_version"]) is not int or doc["schema_version"] != 1
+            or str(uuid.UUID(str(doc["project_id"]))) != doc["project_id"]):
+        raise Refused("Invalid project or manifest version")
+    identifier(doc["goal_id"], 256)
+    identifier(doc["target"], 256)
+    digest(doc["criteria_sha256"])
+    repos = doc["repos"]
+    if not isinstance(repos, list) or not 1 <= len(repos) <= 128:
+        raise Refused("Expected 1 to 128 components")
+    seen = set()
+    changed = {}
+    observed = {}
+    for item in repos:
+        exact_keys(item, ("repo_id", "base", "head", "role", "inputs_sha256"))
+        key = identifier(item["repo_id"], 256)
+        base = digest(item["base"], git=True)
+        head = digest(item["head"], git=True)
+        expected = "pinned" if base == head else "changed"
+        if key in seen or len(base) != len(head) or item["role"] != expected:
+            raise Refused("Duplicate component or invalid role")
+        seen.add(key)
+        if expected == "changed":
+            changed[key] = head
+        observed[key] = dict(head=head, inputs_sha256=digest(item["inputs_sha256"]))
+    if not changed:
+        raise Refused("No changed components")
+    repos.sort(key=lambda r: r["repo_id"])
+    payload = json.dumps(doc, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    return doc, hashlib.sha256(payload).hexdigest(), changed, observed
+
+
+def review_snapshot(args):
+    doc, sid, changed, expected = review_manifest(args.manifest)
+    if args.action == "release-set":
+        with locked_history(args, doc["goal_id"]) as (identity, rows):
+            if (identity["project_id"] != doc["project_id"] or args.snapshot_id != sid
+                    or not rows or rows[-1].get("request_id") != args.request_id
+                    or rows[-1]["candidate"] != sid or rows[-1]["state"] != "PASS"):
+                raise Refused("Require the latest passing review of this exact snapshot")
+            observed, _ = read_json(args.observed)
+            integration, raw = read_json(args.integration)
+            exact_keys(integration, ("snapshot_id", "verdict", "changed"))
+            if (observed != expected or integration["snapshot_id"] != sid
+                    or integration["verdict"] != "PASS"
+                    or hashlib.sha256(raw).hexdigest() != rows[-1]["evidence_sha256"]):
+                raise Refused("Snapshot, deployment inputs or integration result changed")
+            reports = integration["changed"]
+            exact_keys(reports, changed)
+            for key, head in changed.items():
+                entry = reports[key]
+                exact_keys(entry, ("head", "ci_sha256", "review_sha256"))
+                if entry["head"] != head:
+                    raise Refused("Evidence for a different component revision")
+                digest(entry["ci_sha256"])
+                digest(entry["review_sha256"])
+    print(json.dumps(dict(snapshot_id=sid)))
+
+
+def git_reader(repo):
+    """Bound reads from an operator-selected trusted Git checkout."""
+    import select
+    import time
+
+    env = git_environment()
+    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+
+    def git(*argv, patch=False):
+        command = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                   "-c", "core.quotePath=true", "-C", str(repo), *argv]
+        if "--name-only" not in argv and not patch:
+            return subprocess.check_output(command, env=env, stderr=subprocess.PIPE,
+                                           timeout=20).rstrip(b"\n")
+        remaining = (32 if patch else 1) * TEXT_LIMIT
+        deadline = time.monotonic() + 20
+        result = hashlib.sha256() if patch else bytearray()
+        with subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, bufsize=0) as proc:
+            try:
+                while True:
+                    wait = deadline - time.monotonic()
+                    if wait <= 0 or not select.select([proc.stdout], [], [], wait)[0]:
+                        raise Refused("Git diff timed out")
+                    block = os.read(proc.stdout.fileno(), min(65536, remaining + 1))
+                    if not block:
+                        break
+                    remaining -= len(block)
+                    if remaining < 0:
+                        raise Refused("Git diff exceeds review limits")
+                    if patch:
+                        result.update(block)
+                    else:
+                        result.extend(block)
+                if proc.wait(timeout=max(0, deadline - time.monotonic())):
+                    raise Refused("Cannot read Git diff")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+        return result.hexdigest() if patch else bytes(result)
+
+    if os.fsdecode(git("rev-parse", "--show-toplevel")) != str(repo):
+        raise Refused("Select the repository root")
+    return git
+
+
+def require_ancestor(git, ancestor, head):
+    if (ancestor == head or not re.fullmatch("[0-9a-f]{%d}" % len(head), ancestor)
+            or git("rev-parse", "--verify", ancestor + "^{commit}") != ancestor.encode()):
+        raise Refused("Select a full ancestor commit")
+    git("merge-base", "--is-ancestor", ancestor, head)
+
+
+def verify_packet(args, packet):
+    fields = {"authors", "reviewer", "route_ready"}
+    options = (args.repo, args.repo_id, args.head, args.base, args.baseline)
+    if not any(x is not None for x in options) and args.previous_snapshot is None:
+        exact_keys(packet, fields)
+        return
+    if not all(options):
+        raise Refused("Provide all component arguments")
+    if args.previous_snapshot is not None:
+        fields.add("previous")
+    exact_keys(packet, fields | {"repo_id", "paths", "diff_sha256", "evidence"})
+    if identifier(packet["repo_id"], 256) != args.repo_id:
+        raise Refused("Unexpected repository")
+    git = git_reader(Path(args.repo).resolve(strict=True))
+    head = digest(args.head, git=True)
+    if git("rev-parse", "--verify", "HEAD") != head.encode():
+        raise Refused("Stale candidate")
+    start = digest(args.base, git=True)
+    if args.previous_snapshot is not None:
+        prev = packet["previous"]
+        exact_keys(prev, ("snapshot_id", "head", "coverage_ref"))
+        if digest(prev["snapshot_id"]) != args.previous_snapshot:
+            raise Refused("Previous snapshot mismatch")
+        identifier(prev["coverage_ref"], 1024)
+        start = digest(prev["head"], git=True)
+        require_ancestor(git, args.base, start)
+    changed = release_changes(git, start, head)
+    if args.baseline != args.base:
+        require_ancestor(git, args.base, digest(args.baseline, git=True))
+        require_ancestor(git, args.baseline, head)
+    evidence = packet["evidence"]
+    if not isinstance(evidence, list) or len(evidence) != 2:
+        raise Refused("Require baseline and candidate evidence")
+    expected = {"baseline": args.baseline, "candidate": head}
+    for item in evidence:
+        exact_keys(item, ("role", "revision", "digest"))
+        if item["revision"] != expected.pop(item["role"]):
+            raise Refused("Evidence for a different revision")
+        digest(item["digest"])
+    paths = packet["paths"]
+    if not changed or not isinstance(paths, list):
+        raise Refused("Invalid packet paths")
+    actual = set(changed.decode("utf-8").removesuffix("\0").split("\0"))
+    for name in [*paths, *actual]:
+        if (not isinstance(name, str) or not name or name.startswith("/") or "\0" in name
+                or any(x in ("", ".", "..") for x in name.split("/"))):
+            raise Refused("Unsafe packet path")
+    supplied = set(paths)
+    if len(supplied) != len(paths):
+        raise Refused("Duplicate packet paths")
+    if actual != supplied:
+        raise Refused(json.dumps(dict(missing=sorted(actual - supplied), extra=sorted(supplied - actual))))
+    patch = git("diff", "--no-color", "--binary", "--full-index", "--no-ext-diff",
+                "--no-textconv", "--no-renames", "--ignore-submodules=none", start, head, "--",
+                patch=True)
+    if patch != packet["diff_sha256"] or git("rev-parse", "--verify", "HEAD") != head.encode():
+        raise Refused("Patch or candidate changed")
+
+
+def review_preflight(args):
+    packet, _ = read_json(args.packet)
+    if not isinstance(packet, dict) or packet.get("route_ready") is not True:
+        raise Refused("Verify the independent route before starting")
+    check_models(packet)
+    verify_packet(args, packet)
+    print(json.dumps({"ready": True}))
 
 
 def registered_text(task, planned=None):
@@ -557,18 +863,42 @@ def finish(args):
 class ActionParser(argparse.ArgumentParser):
     def error(self, message):
         # Both subparser errors and leftover arguments can echo sensitive paths.
-        if sys.argv[1:2] == ["review-round"]:
-            self.exit(2, "review-round: invalid arguments; use review-round --help\n")
+        if sys.argv[1:2] and (sys.argv[1].startswith("review-") or sys.argv[1] in ("release", "release-set")):
+            self.exit(2, "Invalid arguments; see command help\n")
         super().error(message)
 
 
 def main():
     parser = ActionParser(description=__doc__, allow_abbrev=False)
     actions = parser.add_subparsers(dest="action", required=True)
-    check_round = actions.add_parser("review-round", allow_abbrev=False)
-    check_round.add_argument("--root", required=True)
-    check_round.add_argument("--goal", required=True)
-    check_round.add_argument("--kind", choices=("sdd", "review"), required=True)
+    def subcommand(name, project=False):
+        command = actions.add_parser(name, allow_abbrev=False)
+        if project:
+            command.add_argument("--root", required=True)
+            command.add_argument("--kind", choices=("sdd", "review"), required=True)
+            if name != "release-set":
+                command.add_argument("--goal", required=True)
+            command.add_argument("--request-id", required=name != "review-round")
+        return command
+
+    check_round = subcommand("review-round", project=True)
+    check_round.add_argument("--actor")
+    check_round.add_argument("--part", action="append")
+    subcommand("review-status", project=True)
+    conclude = subcommand("review-finish", project=True)
+    conclude.add_argument("--round", required=True)
+    conclude.add_argument("--candidate", required=True)
+    conclude.add_argument("--verdict", choices=(*PART_RESULTS, "ABORTED"), required=True)
+    conclude.add_argument("--evidence-sha256", required=True)
+    conclude.add_argument("--part")
+    subcommand("review-snapshot").add_argument("--manifest", required=True)
+    bundle = subcommand("release-set", project=True)
+    for option in ("manifest", "snapshot-id", "observed", "integration"):
+        bundle.add_argument("--" + option, required=True)
+    before = subcommand("review-preflight")
+    before.add_argument("--packet", required=True)
+    for option in ("repo", "repo-id", "base", "head", "baseline", "previous-snapshot"):
+        before.add_argument("--" + option)
     check_round.add_argument("--round", required=True)
     check_round.add_argument("--candidate", required=True)
     check_round.add_argument("--estimate-minutes")
@@ -583,6 +913,8 @@ def main():
     check_mail.add_argument("--proofread-sha256", required=True)
     check_release = actions.add_parser("release", allow_abbrev=False)
     check_release.add_argument("--repo", type=Path, required=True)
+    check_release.add_argument("--pr-head")
+    check_release.add_argument("--integration-tree")
     check_release.add_argument("--tested", required=True)
     check_release.add_argument("--reviewed", required=True)
     check_release.add_argument("--base", required=True)
@@ -597,9 +929,17 @@ def main():
     check_finish.add_argument("--ledger", type=Path, required=True)
     check_finish.add_argument("--receipt", type=Path, required=True)
     args = parser.parse_args()
+    if args.action.startswith("review-") or args.action in ("release-set", "release"):
+        flags = [x.partition("=")[0] for x in sys.argv[2:] if x.startswith("--")
+                 and not (args.action == "review-round" and x.partition("=")[0] == "--part")]
+        if len(set(flags)) != len(flags):
+            parser.error("Repeated option")
     try:
         {"write": write, "mail": mail, "release": release, "finish": finish,
-         "plan-text": plan_text, "review-round": review_round}[args.action](args)
+         "plan-text": plan_text, "review-round": review_round,
+         "review-status": review_request, "review-finish": review_request,
+         "review-snapshot": review_snapshot, "release-set": review_snapshot,
+         "review-preflight": review_preflight}[args.action](args)
         return 0
     except Refused as error:
         print(error, file=sys.stderr)

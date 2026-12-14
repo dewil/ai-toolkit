@@ -115,6 +115,36 @@ class TrackedRounds(Base):
         self.rejected(self.cli("review-round", *self.b("g2"), "--round", 1, "--candidate", A, "--part", "a"))
 
 
+    def test_partial_loss_aborts_only_with_evidence(self):
+        self.assertEqual(self.reserve(1, "attempt", parts=["one", "two"]).returncode, 0)
+        self.assertEqual(self.finish(1, "attempt", "PASS", part="one").returncode, 0)
+        self.rejected(self.reserve(2, "replacement"))
+        self.rejected(self.finish(1, "attempt", "ABORTED", ev=""))
+        self.assertEqual(self.finish(1, "attempt", "ABORTED").returncode, 0)
+        self.rejected(self.finish(1, "attempt", "PASS", part="two"))
+        self.rejected(self.reserve(2, "attempt"))
+        self.rejected(self.cli("review-round", *self.b(), "--round", 2, "--candidate", A))
+        self.assertEqual(self.reserve(2, "next", B).returncode, 0)
+        self.assertEqual(json.loads(self.status("attempt").stdout)["parts"]["one"]["verdict"], "PASS")
+
+    def test_finish_reserve_interleaving(self):
+        self.assertEqual(self.reserve(1, "first").returncode, 0)
+        out = {}
+        def finish():
+            out["finish"] = self.finish(1, "first", "NEEDS_FIX").returncode
+        t = threading.Thread(target=finish)
+        t.start()
+        later = self.reserve(2, "second", B)
+        t.join()
+        if out["finish"] != 0:
+            self.assertEqual(later.returncode, 2)
+            self.assertEqual(self.finish(1, "first", "NEEDS_FIX").returncode, 0)
+        if later.returncode != 0:
+            self.assertEqual(self.reserve(2, "second", B).returncode, 0)
+        self.assertEqual(json.loads(self.status("first").stdout)["state"], "NEEDS_FIX")
+        self.assertEqual(json.loads(self.status("second").stdout)["state"], "reserved")
+
+
 class SnapshotAndRelease(Base):
     def man(self, **over):
         m = {"schema_version": 1, "project_id": self.pid, "goal_id": "g1", "criteria_sha256": H, "target": "t",
@@ -187,6 +217,13 @@ class SnapshotAndRelease(Base):
 
     def test_release_set_needs_pass_verdict(self):
         sid, mp, integ = self.stage(verdict="NEEDS_FIX")
+        self.rejected(self.rel(sid, mp, integ))
+
+
+    def test_new_attempt_invalidates_earlier_release(self):
+        sid, mp, integ = self.stage()
+        self.assertEqual(self.rel(sid, mp, integ).returncode, 0)
+        self.assertEqual(self.reserve(2, "q2", kind="sdd", cand=B).returncode, 0)
         self.rejected(self.rel(sid, mp, integ))
 
 
