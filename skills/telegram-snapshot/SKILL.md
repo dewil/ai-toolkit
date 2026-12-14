@@ -13,7 +13,7 @@ description: "Настроить или починить инкрементал�
 
 ## Owner-режим
 
-[Перевод клиента с direct на owner](../../docs/telegram-session-owner.md#перевод-клиента-с-direct-на-owner). В установленном проекте возьми `docs/telegram-session-owner.md` из закреплённого HTTPS-источника `source.base` в `.AI/canon/canon.state.json` или из того же предоставленного снимка. Сверь версию клиента с работающим шлюзом. При отказе `DIRECT_DISABLED` запроси разрешённый маршрут, не меняй маркер.
+[Перевод клиента с direct на owner](../../docs/telegram-session-owner.md#перевод-клиента-с-direct-на-owner). В установленном проекте возьми `docs/telegram-session-owner.md` из закреплённого HTTPS-источника `source.base` в `.AI/canon/canon.state.json` или из того же предоставленного снимка. Сверь версию клиента с работающим шлюзом. При отказе `DIRECT_DISABLED` запроси разрешённый маршрут, не меняй маркер. Если ссылка на соседний навык не открывается, найди `telegram-send` в каталоге `.AI/START.md` и открой `.AI/skills/telegram-send/SKILL.md`. Если нужных материалов нет, приостанови переход.
 
 Сначала проверь поля `owner_config`/`owner_root` в `.telegram-snapshot.json`. При наличии одного из них snapshot и pull-one отправляют локальные refresh/checkpoint-заявки владельцу сессии; auth/Telethon у клиента не нужны. Без маршрута direct по инструкции ниже допустим только при отдельном разрешении и отсутствии запрета. Флаги `--owner-config PATH`/`--owner-root PATH` доступны обоим скриптам и целиком заменяют проектный источник, даже если в нем были оба поля. Оба поля в выбранном источнике, пустое значение или битый конфиг дают `INVALID_CONFIG/2`.
 

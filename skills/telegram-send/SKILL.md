@@ -21,7 +21,7 @@ description: "Отправить сообщение в Telegram-чат от им
 
 ## Выбор owner или direct
 
-[Перевод клиента с direct на owner](../../docs/telegram-session-owner.md#перевод-клиента-с-direct-на-owner). В установленном проекте возьми `docs/telegram-session-owner.md` из закреплённого HTTPS-источника `source.base` в `.AI/canon/canon.state.json` или из того же предоставленного снимка. Сверь версию клиента с работающим шлюзом. При отказе `DIRECT_DISABLED` запроси разрешённый маршрут, не меняй маркер.
+[Перевод клиента с direct на owner](../../docs/telegram-session-owner.md#перевод-клиента-с-direct-на-owner). В установленном проекте возьми `docs/telegram-session-owner.md` из закреплённого HTTPS-источника `source.base` в `.AI/canon/canon.state.json` или из того же предоставленного снимка. Сверь версию клиента с работающим шлюзом. При отказе `DIRECT_DISABLED` запроси разрешённый маршрут, не меняй маркер. Если ссылка на соседний навык не открывается, найди `telegram-snapshot` в каталоге `.AI/START.md` и открой `.AI/skills/telegram-snapshot/SKILL.md`. Если нужных материалов нет, приостанови переход.
 
 До авторизации проверь `.telegram-snapshot.json`: `owner_config` (карта account -> owner_root) или `owner_root` включает owner-режим. `--owner-config PATH` или `--owner-root PATH` заменяет оба проектных поля целиком, включая конфликт в перекрытом файле. Оба поля в выбранном источнике, пустое значение или битый конфиг дают `INVALID_CONFIG/2`. Без маршрута прежний direct доступен только при отдельном разрешении и отсутствии запрета. Один экземпляр owner обслуживает один account; send выбирает account из chats[label], send-one из `--account` (по умолчанию default).
 
