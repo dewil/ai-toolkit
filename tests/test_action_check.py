@@ -59,19 +59,48 @@ class ReleaseTests(unittest.TestCase):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
         self.addCleanup(self.td.cleanup)
-        self.repo = Path(self.td.name)
+        self.repo = Path(self.td.name).resolve()
         git(self.repo, "init", "-q")
         (self.repo / "f.txt").write_text("1\n")
         git(self.repo, "add", "f.txt")
         git(self.repo, "commit", "-q", "-m", "x")
         self.head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo, text=True).strip()
 
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        self.receipt = Path(outside.name).resolve() / "review.json"
+        self.receipt.write_text(json.dumps(dict(schema_version=1, base="ROOT", head=self.head,
+                                                verdict="PASS", authors=["a"], reviewer="r",
+                                                paths=["f.txt"])))
+
     def rel(self, tested=None, reviewed=None):
         return run("release", "--repo", self.repo, "--tested", tested or self.head,
-                   "--reviewed", reviewed or self.head)
+                   "--reviewed", reviewed or self.head, "--base", "ROOT",
+                   "--review-receipt", self.receipt)
 
     def test_ok(self):
         self.assertEqual(self.rel().returncode, 0)
+
+    def test_renamed_and_deleted_paths(self):
+        base = self.head
+        git(self.repo, "mv", "f.txt", "документ.txt")
+        git(self.repo, "commit", "-qm", "rename")
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo, text=True).strip()
+
+        def release(paths):
+            data = dict(schema_version=1, base=base, head=head, verdict="PASS",
+                        authors=["a"], reviewer="r", paths=paths)
+            self.receipt.write_text(json.dumps(data))
+            return run("release", "--repo", self.repo, "--base", base, "--tested", head,
+                       "--reviewed", head, "--review-receipt", self.receipt)
+
+        self.assertEqual(release(["документ.txt"]).returncode, 2)
+        self.assertEqual(release(["документ.txt", "f.txt"]).returncode, 0)
+        git(self.repo, "rm", "документ.txt")
+        git(self.repo, "commit", "-qm", "delete")
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo, text=True).strip()
+        self.assertEqual(release(["f.txt"]).returncode, 0)
+        self.assertEqual(release(["документ.txt"]).returncode, 2)
 
     def test_sha_mismatch_or_short(self):
         for t, v in (("0" * 40, None), (None, "1" * 40), (self.head[:8], None), (None, self.head[:12])):
@@ -93,7 +122,8 @@ class ReleaseTests(unittest.TestCase):
         child = self.repo / "subdir"
         child.mkdir()
         self.assertEqual(run("release", "--repo", child, "--tested", self.head,
-                             "--reviewed", self.head).returncode, 2)
+                             "--reviewed", self.head, "--base", "ROOT",
+                             "--review-receipt", self.receipt).returncode, 2)
 
     def test_dirty_tree(self):
         (self.repo / "f.txt").write_text("2\n")

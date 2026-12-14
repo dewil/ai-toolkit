@@ -156,9 +156,62 @@ def check_sdd_write(root, common, *, dry_run, task=None, model=None, validate_la
             raise Refused("SDD: cannot consume this authorization; recheck with coordinator") from error
 
 
+def check_review_receipt(args, repo, head, changed):
+    """Check a trusted coordinator's attestation, not its provenance."""
+    name = args.review_receipt
+    if Path(name).is_relative_to(repo):
+        raise Refused("Keep the review receipt outside the release tree")
+    record = json.loads(snapshot(name).decode("utf-8"), object_pairs_hook=unique_object)
+    fields = {"schema_version", "base", "head", "verdict", "authors", "reviewer", "paths"}
+    if (not isinstance(record, dict) or set(record) != fields
+            or type(record["schema_version"]) is not int or record["schema_version"] != 1
+            or record["base"] != args.base or record["head"] != head
+            or record["verdict"] != "PASS"):
+        raise Refused("Expected a passing review for this base and candidate")
+
+    authors = record["authors"]
+    if not isinstance(authors, list) or not authors:
+        raise Refused("Identify all significant authors, including test authors")
+    models = set()
+    for model in [*authors, record["reviewer"]]:
+        if (not isinstance(model, str) or not model or model != model.strip()
+                or not model.isprintable() or model.casefold() in models or model.casefold() == "unknown"):
+            raise Refused("Expected distinct known authors and an independent reviewer")
+        models.add(model.casefold())
+
+    paths = record["paths"]
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) for p in paths):
+        raise Refused("Missing reviewed paths")
+    reviewed = {p.encode("utf-8") for p in paths}
+    actual = set(changed.removesuffix(b"\0").split(b"\0"))
+    if not changed or len(reviewed) != len(paths) or reviewed != actual:
+        raise Refused("Review all changed paths, including tests and deletions")
+
+
+def release_changes(git, base, head):
+    config = git("config", "--name-only", "--list", "-z").lower().split(b"\0")
+    grafts = git("rev-parse", "--path-format=absolute", "--git-path", "info/grafts")
+    if (git("rev-parse", "--is-shallow-repository") != b"false"
+            or git("for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/")
+            or os.path.lexists(grafts) or b"extensions.partialclone" in config
+            or any(key.startswith(b"remote.") and key.endswith(b".promisor") for key in config)):
+        raise Refused("Use complete, unmodified Git history")
+    if base == "ROOT":
+        if git("rev-list", "--parents", "-n", "1", head) != head.encode():
+            raise Refused("ROOT requires a parentless commit")
+        return git("ls-tree", "-r", "--name-only", "-z", head)
+    if (base == head or not re.fullmatch("[0-9a-f]{%d}" % len(head), base)
+            or git("rev-parse", "--verify", base + "^{commit}") != base.encode()):
+        raise Refused("Select a full ancestor commit as the review base")
+    git("merge-base", "--is-ancestor", base, head)
+    return git("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+               "--ignore-submodules=none", "--name-only", "-z", base, head, "--")
+
+
 def release(args):
     repo = args.repo.resolve(strict=True)
     env = git_environment()
+    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
 
     def git(*argv):
         return subprocess.check_output(
@@ -171,6 +224,8 @@ def release(args):
     head = git("rev-parse", "--verify", "HEAD").decode("ascii")
     if args.reviewed != head or args.tested != head:
         raise Refused("Verify tests and review for the exact release commit")
+    changed = release_changes(git, args.base, head)
+    check_review_receipt(args, repo, head, changed)
     if any(row[:1].islower() or row.startswith(b"S")
            for row in git("ls-files", "-v", "-z").split(b"\0")):
         raise Refused("Use a full checkout without hidden index flags")
@@ -370,6 +425,8 @@ def main():
     check_release.add_argument("--repo", type=Path, required=True)
     check_release.add_argument("--tested", required=True)
     check_release.add_argument("--reviewed", required=True)
+    check_release.add_argument("--base", required=True)
+    check_release.add_argument("--review-receipt", required=True)
     check_finish = actions.add_parser("finish", allow_abbrev=False)
     check_finish.add_argument("--text-pin")
     plan = actions.add_parser("plan-text", allow_abbrev=False)
