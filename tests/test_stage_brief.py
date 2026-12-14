@@ -292,6 +292,33 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(len(self.sends()), 1)
 
 
+    def test_first_submit_needs_durable_parent_chain(self):
+        # Fail only the parent of the newly created queue, including on retry.
+        program = """
+import os, sys, runpy
+sync = os.fsync
+def check(fd):
+    parent = os.path.expanduser("~/.local/state/ai-toolkit")
+    if os.path.exists(parent) and os.path.samestat(os.stat(parent), os.fstat(fd)):
+        raise OSError("synthetic parent sync failure")
+    sync(fd)
+os.fsync = check
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        _, raw, digest = self.pkg()
+        env = dict(HOME=str(self.home), PATH=str(self.bin), FAKE_HC=str(self.fake))
+        for flags, code in (([], 3), (["--retry"], 2)):
+            r = subprocess.run([sys.executable, "-B", "-c", program, SCRIPT, "submit",
+                                "--root", self.root["a"], "--approved-sha256", digest, *flags],
+                               input=raw, env=env, capture_output=True, timeout=30)
+            self.assertEqual(r.returncode, code)
+            self.assertEqual(self.sends(), [])
+        self.assertEqual(self.state(self.status()), "pending")
+        self.assertEqual(self.state(self.submit(retry=True)), "pending")
+        self.assertEqual(len(self.sends()), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
 

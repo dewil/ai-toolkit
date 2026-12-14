@@ -122,6 +122,20 @@ def queue(create):
     return path
 
 
+def confirm_storage(folder, fd):
+    # Commit the file entry, then every directory entry up to the durable HOME.
+    # A previous interrupted attempt may already have created the whole chain.
+    os.fsync(fd)
+    home = Path.home()
+    while folder != home:
+        folder = folder.parent
+        parent = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+
+
 class SyncUncertain(OSError):
     """The new state is visible, but persistence has not been confirmed."""
 
@@ -137,7 +151,7 @@ def save(path, record, fd):
             os.fsync(out.fileno())
             os.replace(out.name, path)
             try:
-                os.fsync(fd)
+                confirm_storage(path.parent, fd)
             except OSError as error:
                 raise SyncUncertain() from error
         finally:
@@ -173,7 +187,7 @@ def handle(args, owner, sid, raw, target, folder, fd):
         row = load(path, sid)
         # A previous rename may be visible even though its directory sync failed.
         # Confirm it under the same lock before returning or advancing any state.
-        os.fsync(fd)
+        confirm_storage(folder, fd)
     else:
         require(args.cmd == "submit" and not args.retry)
         row = dict(schema_version=1, sender=owner, recipient=target[0], received=None, pending=None)
