@@ -435,7 +435,7 @@ def install_step(root, step):
         path.mkdir()
         ab.sync_dir(path.parent)
     elif step['kind'] == 'file':
-        ab.atomic_bytes(path, payload(step), step['after']['mode'])
+        ab.write_project_file(root, path, payload(step), step['after']['mode'])
     else:
         path.symlink_to(step['after']['target'], target_is_directory=True)
         ab.sync_dir(path.parent)

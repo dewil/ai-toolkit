@@ -604,7 +604,7 @@ def install_action(root, action):
         target.mkdir()
         ab.sync_dir(target.parent)
     else:
-        ab.atomic_bytes(target, base64.b64decode(action['data'], validate=True), after['mode'])
+        ab.write_project_file(root, target, base64.b64decode(action['data'], validate=True), after['mode'])
     if ab.descriptor(root, path) != after:
         raise Invalid(f'Post-write drift: {path}')
 

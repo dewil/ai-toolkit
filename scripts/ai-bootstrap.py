@@ -513,15 +513,19 @@ def role_views(sources):
         if key not in sources:
             continue
         data = sources[key]
-        header, sep, body = data.partition(b'\n---\n')
-        # Legacy bundles and project-specific native overrides keep their own tools.
-        if sep and b'\ntools:' in header:
+        newline = b'\r\n' if data.startswith(b'---\r\n') else b'\n'
+        header, sep, body = data.partition(newline + b'---' + newline)
+        # Native overrides need not declare tools. Keep their original bytes,
+        # including CRLF. A previously portable entry cannot change formats.
+        if sep and any(not line.startswith((b'name:', b'description:'))
+                       for line in header.splitlines()[1:] if line.strip()):
             continue
+        header = header.replace(b'\r\n', b'\n')
         prefix = b'---\nname: ' + Path(key).stem.encode() + b'\ndescription: '
         if not sep or not header.startswith(prefix) or not re.fullmatch(
                 rb'[^\r\n]+', header[len(prefix):]) or not body.strip():
             raise Invalid(f'Expected name, one-line description and body: {key}')
-        rendered[key] = header + b'\n' + profile + sep + body
+        rendered[key] = (header + b'\n' + profile).replace(b'\n', newline) + sep + body
     if not rendered:
         return {}
     return {ROLE_VIEW + k[len('agents/'):]: rendered.get(k, v)
@@ -980,8 +984,16 @@ def sync_dir(path):
         os.close(fd)
 
 
-def atomic_bytes(path, data, mode=0o600):
-    temp = path.parent / ('.' + path.name + '.ai-' + uuid.uuid4().hex)
+def write_project_file(root, path, data, mode):
+    # A crash inside replace must not leave a partial file in an agent catalogue.
+    if path.relative_to(root).as_posix().startswith(('.AI/roles/', ROLE_VIEW)):
+        atomic_bytes(path, data, mode, staging=root / TXN)
+    else:
+        atomic_bytes(path, data, mode)
+
+
+def atomic_bytes(path, data, mode=0o600, *, staging=None):
+    temp = (staging or path.parent) / ('.' + path.name + '.ai-' + uuid.uuid4().hex)
     try:
         with temp.open('xb') as stream:
             stream.write(data)
@@ -990,6 +1002,8 @@ def atomic_bytes(path, data, mode=0o600):
         os.chmod(temp, mode)
         os.replace(temp, path)
         sync_dir(path.parent)
+        if staging is not None:
+            sync_dir(staging)
     finally:
         if temp.exists():
             temp.unlink()
@@ -1140,7 +1154,7 @@ def finish(root, journal):
             path.symlink_to(after['target'], target_is_directory=True)
             sync_dir(path.parent)
         else:
-            atomic_bytes(path, base64.b64decode(action['data']), after['mode'])
+            write_project_file(root, path, base64.b64decode(action['data']), after['mode'])
     # Validate the receipt before declaring the generation committed.
     state = load_state(root)
     assert_outputs(root, state)
