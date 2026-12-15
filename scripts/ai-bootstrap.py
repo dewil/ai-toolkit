@@ -933,6 +933,12 @@ def assert_outputs_for_roles(root, state):
             raise Invalid(f'Changed native role output: {rel}')
 
 
+def check_role_publication(root, state):
+    # Recheck at cutover and state commit, not just before replay starts.
+    check_role_tree(root, state)
+    assert_outputs_for_roles(root, state)
+
+
 def assert_outputs(root, state):
     assert_outputs_for_roles(root, state)
     for rel, expected in state['context']['outputs'].items():
@@ -1145,11 +1151,12 @@ def validate_future(root, journal):
     for rel, expected in state['context']['outputs'].items():
         if sha(future_bytes(rel)) != expected:
             raise Invalid(f'Future output differs from receipt: {rel}')
+    return state
 
 
 def finish(root, journal):
     refuse_sync(root)
-    validate_future(root, journal)
+    state = validate_future(root, journal)
     # Preflight all changes, so one conflict cannot cause additional writes.
     for action in journal['actions']:
         cur = descriptor(root, action['path'])
@@ -1157,6 +1164,8 @@ def finish(root, journal):
             raise Invalid(f'Transaction conflict: {action["path"]}; preserved, journal retained')
     for action in journal['actions']:
         rel = action['path']
+        if rel in (ROLE_LINK, STATE):
+            check_role_publication(root, state)
         after = action['after']
         cur = descriptor(root, rel)
         if cur == after:
@@ -1174,6 +1183,7 @@ def finish(root, journal):
             write_project_file(root, path, base64.b64decode(action['data']), after['mode'])
     # Validate the receipt before declaring the generation committed.
     state = load_state(root)
+    check_role_tree(root, state)
     assert_outputs(root, state)
     assert_links(root)
     (root / JOURNAL).unlink()

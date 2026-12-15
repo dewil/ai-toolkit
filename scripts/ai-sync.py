@@ -613,8 +613,7 @@ def finish(root, journal, replay=False):
     state = validate_future(root, journal)
     for action in journal['actions']:
         if action['path'] in (ab.ROLE_LINK, ab.STATE):
-            ab.check_role_tree(root, state)
-            ab.assert_outputs_for_roles(root, state)
+            ab.check_role_publication(root, state)
         # Recheck retained inputs before each step, including the state commit.
         for path, desc in journal['inputs'].items():
             if ab.descriptor(root, path) != desc:

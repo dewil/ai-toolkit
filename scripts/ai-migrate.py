@@ -360,6 +360,7 @@ def validate_journal(journal):
 def preflight(root, journal):
     ab.refuse_sync(root)
     validate_journal(journal)
+    ab.check_role_tree(root, journal['state'])
     ab.private_tracked(root)
     pending = set()
     for step in journal['steps']:
@@ -449,9 +450,12 @@ def finish(root, journal):
     ab.refuse_sync(root)
     preflight(root, journal)
     for step in journal['steps']:
+        if step['path'] in (ab.ROLE_LINK, ab.STATE):
+            ab.check_role_publication(root, journal['state'])
         install_step(root, step)
     state = ab.load_state(root)
     ab.assert_layout(root)
+    ab.check_role_tree(root, state)
     ab.assert_links(root)
     ab.assert_outputs(root, state)
     if ab.current_context(root, state)[1] != state['context']:
