@@ -1,0 +1,243 @@
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+NATIVE = {
+    "code-reviewer": dict(tools=["Read", "Grep", "Glob", "Bash"], model="sonnet",
+                          effort="medium", color="yellow", memory="project"),
+    "debugger": dict(tools=["Read", "Edit", "Bash", "Grep", "Glob"], model="sonnet",
+                     effort="medium", color="red", memory=None),
+}
+LEGACY = {
+    "code-reviewer": b"---\nname: code-reviewer\ndescription: Old reviewer\ntools: Read, Grep\n"
+                     b"model: opus\neffort: high\ncolor: blue\nmemory: project\n---\nOld reviewer body\n",
+    "debugger": b"---\nname: debugger\ndescription: Old debugger\ntools: Read, Bash\n"
+                b"model: opus\neffort: high\ncolor: green\n---\nOld debugger body\n",
+}
+
+
+def run(script, verb, root, *extra):
+    cmd = [sys.executable, "-B", str(ROOT / "scripts" / script), verb, "--root", str(root), *extra]
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=180, cwd=str(root))
+
+
+def parse(path):
+    text = Path(path).read_bytes().decode()
+    assert text.startswith("---\n"), f"no frontmatter in {path}"
+    head, body = text[4:].split("\n---\n", 1)
+    fm = {}
+    for line in head.splitlines():
+        if ":" in line and not line.startswith((" ", "-")):
+            key, value = line.split(":", 1)
+            fm[key.strip()] = value.strip()
+    return fm, body.encode()
+
+
+def tool_list(value):
+    return [x.strip() for x in value.strip("[] ").split(",") if x.strip()]
+
+
+class PortableRolesTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        os.chmod(self.tmp, 0o700)
+        self.proj = self.tmp / "proj"
+        self.proj.mkdir(mode=0o700)
+        os.chmod(self.proj, 0o700)
+
+    def ok(self, proc):
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return proc
+
+    def install(self, bundle):
+        self.ok(run("ai-bootstrap.py", "apply", self.proj, "--bundle", str(bundle), "--types", "coding",
+                    "--adapters", "codex,claude,kimi", "--project-id", str(uuid.uuid4())))
+
+    def legacy_bundle(self):
+        dest = self.tmp / "legacy"
+        dest.mkdir(mode=0o700)
+        ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
+        shutil.copy2(ROOT / "manifest.yaml", dest / "manifest.yaml")
+        shutil.copytree(ROOT / "templates" / "ai", dest / "templates" / "ai", symlinks=True, ignore=ignore)
+        for name in ("rules", "commands", "skills", "agents", "scripts"):
+            shutil.copytree(ROOT / name, dest / name, symlinks=True, ignore=ignore)
+        for name, data in LEGACY.items():
+            (dest / "agents" / f"{name}.md").write_bytes(data)
+        return dest
+
+    def roles(self):
+        return self.proj / ".AI" / "roles"
+
+    def native(self):
+        return self.proj / ".claude" / "agents"
+
+    def force_legacy_link(self, target="../.AI/roles"):
+        link = self.native()
+        if link.is_symlink():
+            link.unlink()
+        elif link.exists():
+            shutil.rmtree(link)
+        link.parent.mkdir(exist_ok=True)
+        os.symlink(target, link)
+
+    def plan(self):
+        proc = self.ok(run("ai-sync.py", "plan", self.proj, "--bundle", str(ROOT)))
+        return json.loads(proc.stdout)
+
+    def sync_apply(self):
+        data = self.plan()
+        self.assertIs(data["applicable"], True)
+        self.assertEqual(data["status"], "planned")
+        self.ok(run("ai-sync.py", "apply", self.proj, "--bundle", str(ROOT), "--expect-plan", data["plan_sha256"]))
+
+    def assert_roles_current(self):
+        for name, want in NATIVE.items():
+            generic, gbody = parse(self.roles() / f"{name}.md")
+            self.assertEqual(set(generic), {"name", "description"})
+            self.assertEqual(generic["name"], name)
+            self.assertIn("MODELS", gbody.decode())
+            fm, body = parse(self.native() / f"{name}.md")
+            self.assertEqual(fm["name"], name)
+            self.assertEqual(tool_list(fm["tools"]), want["tools"])
+            for key in ("model", "effort", "color"):
+                self.assertEqual(fm[key], want[key])
+            self.assertEqual(fm.get("memory"), want["memory"])
+            self.assertEqual(body, gbody)
+        text = (self.roles() / "code-reviewer.md").read_text()
+        for word in ("BLOCKED", "PASS with notes", "PASS"):
+            self.assertIn(word, text)
+        start = (self.proj / ".AI" / "START.md").read_text()
+        for name in NATIVE:
+            self.assertIn(name, start)
+        self.assertEqual((self.roles() / "explorer.md").read_bytes(), (self.native() / "explorer.md").read_bytes())
+
+    def test_fresh_install(self):
+        self.install(ROOT)
+        self.assert_roles_current()
+        self.ok(run("ai-bootstrap.py", "check", self.proj))
+        self.ok(run("ai-sync.py", "check", self.proj))
+
+    def test_unchanged_generic_roles_control(self):
+        self.install(ROOT)
+        before = {n: (self.roles() / f"{n}.md").read_bytes() for n in NATIVE}
+        # First sync records the template and its own provenance.
+        if self.plan()["status"] == "planned":
+            self.sync_apply()
+        data = self.plan()
+        self.assertEqual(data["status"], "up-to-date")
+        self.assertIsInstance(data["plan_sha256"], str)
+        self.ok(run("ai-bootstrap.py", "build", self.proj))
+        self.assertEqual(before, {n: (self.roles() / f"{n}.md").read_bytes() for n in NATIVE})
+
+    def test_portable_edit_updates_native(self):
+        self.install(ROOT)
+        with open(self.roles() / "debugger.md", "a", encoding="utf-8") as fh:
+            fh.write("\nPortable edit marker.\n")
+        self.ok(run("ai-bootstrap.py", "build", self.proj))
+        self.assertIn("Portable edit marker.", (self.native() / "debugger.md").read_text())
+        self.assert_roles_current()
+
+    def test_manual_generated_edit_not_silently_lost(self):
+        self.install(ROOT)
+        target = self.native() / "code-reviewer.md"
+        self.assertNotEqual(target.resolve(), (self.roles() / "code-reviewer.md").resolve())
+        target.write_text(target.read_text() + "\nManual generated edit.\n")
+        proc = run("ai-bootstrap.py", "build", self.proj)
+        self.assertTrue(proc.returncode != 0 or "Manual generated edit." in target.read_text(),
+                        proc.stdout + proc.stderr)
+
+    def test_legacy_symlink_upgrade(self):
+        self.install(self.legacy_bundle())
+        self.force_legacy_link()
+        self.assertEqual((self.roles() / "debugger.md").read_bytes(), LEGACY["debugger"])
+        self.sync_apply()
+        self.assert_roles_current()
+        self.assertEqual(self.plan()["status"], "up-to-date")
+        self.ok(run("ai-sync.py", "check", self.proj))
+        self.ok(run("ai-bootstrap.py", "check", self.proj))
+
+    def test_local_only_role_survives_sync(self):
+        self.install(self.legacy_bundle())
+        self.force_legacy_link()
+        intent = self.proj / ".AI" / "canon" / "canon.intent.yaml"
+        data = json.loads(intent.read_text())
+        data.setdefault("local_only", []).append("agents/mine.md")
+        intent.write_text(json.dumps(data, indent=2))
+        (self.roles() / "mine.md").write_text("---\nname: mine\ndescription: Local role\n---\nLocal body\n")
+        self.sync_apply()
+        self.assertTrue((self.roles() / "mine.md").is_file())
+        self.assertTrue((self.native() / "mine.md").is_file())
+        self.assertIn("Local body", (self.native() / "mine.md").read_text())
+        self.assert_roles_current()
+
+    def test_switch_recovery_keeps_native_limits(self):
+        from test_ai_sync_recovery import WRAPPER
+        from test_ai_bootstrap import snapshot
+        for timing in ("before", "after"):
+            with self.subTest(timing=timing):
+                self.proj = self.tmp / timing
+                self.proj.mkdir()
+                self.install(self.legacy_bundle() if timing == "before" else self.tmp / "legacy")
+                digest = self.plan()["plan_sha256"]
+                proc = subprocess.run([sys.executable, "-B", "-c", WRAPPER,
+                    str(ROOT / "scripts/ai-sync.py"), str(self.proj), str(ROOT),
+                    digest, ".claude/agents", timing, "fail"], capture_output=True, timeout=60)
+                self.assertIn(b"FAULT_POINT", proc.stdout)
+                self.assertNotEqual(proc.returncode, 0)
+                for name, profile in NATIVE.items():
+                    entry = self.native() / (name + ".md")
+                    if timing == "before":
+                        self.assertEqual(entry.read_bytes(), LEGACY[name])
+                    else:
+                        self.assertEqual(tool_list(parse(entry)[0]["tools"]), profile["tools"])
+                self.ok(run("ai-sync.py", "recover", self.proj))
+                self.assert_roles_current()
+                prior = snapshot(self.proj)
+                self.ok(run("ai-sync.py", "recover", self.proj))
+                self.assertEqual(snapshot(self.proj), prior)
+
+    def test_unregistered_role_is_never_hidden(self):
+        from test_ai_bootstrap import snapshot
+        self.install(self.legacy_bundle())
+        extra = self.roles() / "extra.md"
+        extra.write_text("local-only")
+        before = snapshot(self.proj)
+        plan = run("ai-sync.py", "plan", self.proj, "--bundle", str(ROOT))
+        self.assertTrue(plan.returncode or not json.loads(plan.stdout)["applicable"])
+        self.assertEqual(before, snapshot(self.proj))
+        self.assertEqual((self.native() / extra.name).read_text(), "local-only")
+
+    def test_unexpected_link_target_refused(self):
+        self.install(self.legacy_bundle())
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        (elsewhere / "keep.md").write_text("precious\n")
+        self.force_legacy_link(str(elsewhere))
+        before = {p.name: p.read_bytes() for p in self.roles().iterdir()}
+        plan = run("ai-sync.py", "plan", self.proj, "--bundle", str(ROOT))
+        refused = plan.returncode != 0
+        if not refused:
+            data = json.loads(plan.stdout)
+            refused = data.get("applicable") is not True
+            if not refused:
+                apply = run("ai-sync.py", "apply", self.proj, "--bundle", str(ROOT),
+                            "--expect-plan", data["plan_sha256"])
+                self.assertNotEqual(apply.returncode, 0, apply.stdout)
+        self.assertTrue(self.native().is_symlink())
+        self.assertEqual(os.readlink(self.native()), str(elsewhere))
+        self.assertEqual([p.name for p in elsewhere.iterdir()], ["keep.md"])
+        self.assertEqual((elsewhere / "keep.md").read_text(), "precious\n")
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.roles().iterdir()})
+
+
+if __name__ == "__main__":
+    unittest.main()
