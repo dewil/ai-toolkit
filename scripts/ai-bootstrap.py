@@ -495,6 +495,75 @@ def verify_tool_generation(root, revision, generation=None):
 
 
 
+# Claude reads one directory. Keep the compatibility link on the old directory
+# until every registered role in the new view has been written and checked.
+ROLE_LINK = '.claude/agents'
+ROLE_VIEW = '.AI/claude-roles/'
+ROLE_TARGET = '../' + ROLE_VIEW.rstrip('/')
+ROLE_PROFILES = {
+    'agents/code-reviewer.md': b'tools: Read, Grep, Glob, Bash\nmodel: sonnet\neffort: medium\ncolor: yellow\nmemory: project',
+    'agents/debugger.md': b'tools: Read, Edit, Bash, Grep, Glob\nmodel: sonnet\neffort: medium\ncolor: red',
+}
+
+
+def role_views(sources):
+    """Render the two-field portable contract. Preserve existing native roles verbatim."""
+    rendered = {}
+    for key, profile in ROLE_PROFILES.items():
+        if key not in sources:
+            continue
+        data = sources[key]
+        header, sep, body = data.partition(b'\n---\n')
+        # Legacy bundles and project-specific native overrides keep their own tools.
+        if sep and b'\ntools:' in header:
+            continue
+        prefix = b'---\nname: ' + Path(key).stem.encode() + b'\ndescription: '
+        if not sep or not header.startswith(prefix) or not re.fullmatch(
+                rb'[^\r\n]+', header[len(prefix):]) or not body.strip():
+            raise Invalid(f'Expected name, one-line description and body: {key}')
+        rendered[key] = header + b'\n' + profile + sep + body
+    if not rendered:
+        return {}
+    return {ROLE_VIEW + k[len('agents/'):]: rendered.get(k, v)
+            for k, v in sources.items() if k.startswith('agents/')}
+
+
+def guard_profiles(old, current):
+    if not set(old.get('portable_roles', [])) <= set(current.get('portable_roles', [])):
+        raise Invalid('Cannot replace a portable role with a native profile')
+
+
+def role_paths(state):
+    return {p for p in state['context']['outputs'] if p.startswith(ROLE_VIEW)}
+
+
+def links_for(state):
+    return {**LINKS, ROLE_LINK: ROLE_TARGET} if role_paths(state) else LINKS
+
+
+def output_mode(path):
+    return 0o600 if path.startswith(ROLE_VIEW) else 0o644
+
+
+def check_role_tree(root, state):
+    """Never hide a new local agent or adopt an unmanaged file as generated."""
+    expected = role_paths(state)
+    if not expected:
+        return
+    for folder in ('.AI/roles/', ROLE_VIEW):
+        info = descriptor(root, folder[:-1])
+        if info is None:
+            continue
+        if info != {'kind': 'dir'}:
+            raise Invalid(f'Unsafe role directory: {folder}')
+        for here, dirs, names in os.walk(root / folder, onerror=tool_walk_error):
+            for name in dirs + names:
+                path = Path(here) / name
+                rel = path.relative_to(root / folder).as_posix()
+                if path.is_symlink() or (name in names and ROLE_VIEW + rel not in expected):
+                    raise Invalid(f'Unregistered role path: {folder}{rel}; reconcile before sync')
+
+
 def context(config, sources, start, policy):
     mandatory = policy.get('mandatory')
     limit = policy.get('max_bytes')
@@ -516,15 +585,19 @@ def context(config, sources, start, policy):
     data = text.encode()
     if len(data) > limit:
         raise Invalid(f'Context exceeds budget: {len(data)} > {limit} bytes')
-    outputs = {}
+    outputs = role_views(sources)
+    adapted = sorted(key for key in ROLE_PROFILES if key in sources and
+                     outputs.get(ROLE_VIEW + Path(key).name, sources[key]) != sources[key])
     if set(config['adapters']) & {'codex', 'kimi'}:
         outputs['AGENTS.md'] = data
     if 'claude' in config['adapters']:
         outputs['CLAUDE.md'] = data
     fingerprint = sha(encoded({'config': config, 'policy': policy, 'start': sha(start),
                                'sources': {p: sha(v) for p, v in sources.items()}}))
-    return outputs, {'inputs_sha256': fingerprint,
-                     'outputs': {p: sha(v) for p, v in outputs.items()}}
+    receipt = {'inputs_sha256': fingerprint, 'outputs': {p: sha(v) for p, v in outputs.items()}}
+    if adapted:
+        receipt['portable_roles'] = adapted
+    return outputs, receipt
 
 
 def file_action(rel, data, before=None, mode=0o644):
@@ -715,8 +788,8 @@ def package(args, root):
     actions.append(file_action('.gitignore', files.pop('.gitignore'), ignore_before))
     for rel, data in sorted(files.items()):
         if rel != STATE:
-            actions.append(file_action(rel, data, mode=0o755 if rel.startswith('scripts/') else 0o644))
-    for rel, target in LINKS.items():
+            actions.append(file_action(rel, data, mode=0o755 if rel.startswith('scripts/') else output_mode(rel)))
+    for rel, target in links_for(state).items():
         actions.append({'path': rel, 'before': None, 'after': {'kind': 'link', 'target': target}})
     actions.append(file_action(STATE, files[STATE]))
     return actions, state
@@ -803,6 +876,14 @@ def validate_state(state, config=None):
     expected = ({'AGENTS.md'} if set(config['adapters']) & {'codex', 'kimi'} else set())
     if 'claude' in config['adapters']:
         expected.add('CLAUDE.md')
+    if isinstance(ctx, dict) and isinstance(ctx.get('outputs'), dict):
+        names = ctx.get('portable_roles', [])
+        if (not isinstance(names, list) or not all(isinstance(n, str) and n in ROLE_PROFILES
+                and (n in files or n in local_files) for n in names)
+                or names != sorted(set(names)) or bool(names) != bool(role_paths(state))):
+            raise Invalid('Invalid portable role receipt')
+    if isinstance(ctx, dict) and isinstance(ctx.get('outputs'), dict) and role_paths(state):
+        expected.update(ROLE_VIEW + p[len('agents/'):] for p in [*files, *local_files] if p.startswith('agents/'))
     if (not isinstance(ctx, dict) or not isinstance(ctx.get('outputs'), dict) or
             set(ctx['outputs']) != expected or
             not re.fullmatch(r'[0-9a-f]{64}', str(ctx.get('inputs_sha256', ''))) or
@@ -827,14 +908,23 @@ def current_context(root, state):
     return context(json_file(root, PROJECT), sources, read_file(root, '.AI/START.md'), json_file(root, POLICY))
 
 
+def assert_outputs_for_roles(root, state):
+    for rel in role_paths(state):
+        expected = state['context']['outputs'][rel]
+        if descriptor(root, rel) != {'kind': 'file', 'mode': 0o600, 'sha256': expected}:
+            raise Invalid(f'Changed native role output: {rel}')
+
+
 def assert_outputs(root, state):
+    assert_outputs_for_roles(root, state)
     for rel, expected in state['context']['outputs'].items():
-        if sha(read_file(root, rel)) != expected:
+        if not rel.startswith(ROLE_VIEW) and sha(read_file(root, rel)) != expected:
             raise Invalid(f'Manually edited output: {rel}; reconcile with .AI sources')
 
 
-def assert_links(root):
-    for rel, target in LINKS.items():
+def assert_links(root, state=None):
+    state = load_state(root) if state is None else state
+    for rel, target in links_for(state).items():
         if descriptor(root, rel) != {'kind': 'link', 'target': target}:
             raise Invalid(f'Compatibility link changed: {rel}')
 
@@ -873,6 +963,7 @@ def check(root):
     assert_layout(root)
     assert_links(root)
     assert_outputs(root, state)
+    check_role_tree(root, state)
     _, ctx = current_context(root, state)
     if ctx != state['context']:
         raise Invalid('Context is stale; run build')
@@ -933,6 +1024,8 @@ def allowed_action(rel, desc):
     safe_relative(rel)
     if rel in ('.AI', '.claude', '.agents', 'scripts', 'docs', 'docs/backlog', 'docs/done'):
         return desc['kind'] == 'dir'
+    if rel == ROLE_LINK and desc == {'kind': 'link', 'target': ROLE_TARGET}:
+        return True
     if rel in LINKS:
         return desc == {'kind': 'link', 'target': LINKS[rel]}
     if rel in ('AGENTS.md', 'CLAUDE.md', '.gitignore'):
@@ -958,14 +1051,15 @@ def validate_journal(journal):
         seen.add(path_key(rel))
         before = action.get('before')
         if before is not None and (not isinstance(before, dict) or before.get('kind') != 'file' or
-                                   rel not in ('AGENTS.md', 'CLAUDE.md', '.gitignore', STATE)):
+                                   (rel not in ('AGENTS.md', 'CLAUDE.md', '.gitignore', STATE) and not rel.startswith(ROLE_VIEW))):
             raise Invalid('Unexpected journal overwrite')
         if after['kind'] == 'file':
             try:
                 data = base64.b64decode(action['data'], validate=True)
             except (ValueError, KeyError, TypeError) as error:
                 raise Invalid('Invalid journal payload') from error
-            if sha(data) != after.get('sha256') or after.get('mode') not in (0o644, 0o755):
+            modes = (0o600,) if rel.startswith(ROLE_VIEW) else (0o644, 0o755)
+            if sha(data) != after.get('sha256') or after.get('mode') not in modes:
                 raise Invalid('Journal payload differs from descriptor')
     if actions[-1]['path'] != STATE:
         raise Invalid('State must be committed last')
@@ -996,6 +1090,24 @@ def validate_future(root, journal):
         target = destination(path)
         if target in pending or descriptor(root, target, hash_file=False) is not None:
             raise Invalid(f'Bootstrap would install an external tool inside the project: {path}')
+    check_role_tree(root, state)
+    if ROLE_LINK in pending and pending[ROLE_LINK]['after']['target'] != links_for(state)[ROLE_LINK]:
+        raise Invalid('Unexpected native role link')
+    if role_paths(state) or any(p.startswith(ROLE_VIEW) for p in pending):
+        actual = role_views({p: future_bytes(destination(p)) for p in
+                             [*state['source_files'], *state.get('local_files', [])] if p.startswith('agents/')})
+        if set(actual) != role_paths(state) or any(future_bytes(p) != data for p, data in actual.items()):
+            raise Invalid('Native role output differs from shared sources')
+        prior = load_state(root) if descriptor(root, STATE) else None
+        if prior:
+            guard_profiles(prior['context'], state['context'])
+        for path, action in pending.items():
+            if path.startswith(ROLE_VIEW) and action['after']['kind'] == 'file':
+                if path not in actual or action['after']['mode'] != 0o600:
+                    raise Invalid('Invalid native role destination')
+                if action['before'] and descriptor(root, path) != action['after'] and (
+                        not prior or action['before']['sha256'] != prior['context']['outputs'].get(path)):
+                    raise Invalid('Cannot replace unowned native role')
     policy = json.loads(future_bytes(POLICY))
     if not isinstance(policy, dict) or policy.get('schema_version', 1) != 1:
         raise Invalid('Unknown future context policy version')
@@ -1061,6 +1173,9 @@ def build(root):
     private_tracked(root)
     private_ignored(root)
     outputs, ctx = current_context(root, state)
+    if set(outputs) != set(state['context']['outputs']):
+        raise Invalid('Role layout changes require sync')
+    check_role_tree(root, state)
     if ctx == state['context']:
         return False
     with writer(root):
@@ -1070,7 +1185,10 @@ def build(root):
         state = load_state(root)
         assert_outputs(root, state)
         outputs, ctx = current_context(root, state)
-        actions = [file_action(p, data, descriptor(root, p)) for p, data in sorted(outputs.items())]
+        guard_profiles(state['context'], ctx)
+        if set(outputs) != set(state['context']['outputs']):
+            raise Invalid('Role layout changes require sync')
+        actions = [file_action(p, data, descriptor(root, p), output_mode(p)) for p, data in sorted(outputs.items())]
         state['context'] = ctx
         actions.append(file_action(STATE, encoded(state), descriptor(root, STATE)))
         transact(root, actions)

@@ -216,6 +216,29 @@ class PortableRolesTest(unittest.TestCase):
         self.assertEqual(before, snapshot(self.proj))
         self.assertEqual((self.native() / extra.name).read_text(), "local-only")
 
+    def test_native_header_cannot_be_smuggled_into_a_shared_role(self):
+        self.install(ROOT)
+        role = self.roles() / "code-reviewer.md"
+        native = self.native() / role.name
+        original = native.read_bytes()
+        role.write_bytes(original.replace(b"Read, Grep", b"Read, Edit, Grep"))
+        self.assertNotEqual(run("ai-bootstrap.py", "build", self.proj).returncode, 0)
+        self.assertNotEqual(run("ai-sync.py", "plan", self.proj, "--bundle", str(ROOT)).returncode, 0)
+        self.assertEqual(native.read_bytes(), original)
+
+    def test_explicit_migration_keeps_local_agents(self):
+        import test_ai_migrate
+        legacy = test_ai_migrate.AiMigrationContract()
+        legacy.setUp()
+        self.addCleanup(legacy.doCleanups)
+        self.proj = legacy.root
+        self.ok(run("ai-migrate.py", "apply", self.proj, "--bundle", str(ROOT),
+                    "--types", "coding", "--adapters", "claude,codex,kimi",
+                    "--project-id", str(uuid.uuid4())))
+        self.ok(run("ai-migrate.py", "check", self.proj))
+        self.assert_roles_current()
+        self.assertEqual((self.native() / "private.md").read_bytes(), b"# Private role\n")
+
     def test_unexpected_link_target_refused(self):
         self.install(self.legacy_bundle())
         elsewhere = self.tmp / "elsewhere"

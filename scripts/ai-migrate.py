@@ -116,6 +116,10 @@ def migration_plan(args, root):
     archive_inputs = {p: tree(root, p) for p in MOVES if ab.descriptor(root, p) is not None}
     files = {a['path']: (payload(a), a['after']['mode']) for a in fresh_actions
              if a['after']['kind'] == 'file' and a['path'] not in ('.gitignore', ab.STATE)}
+    # Generated profiles are rebuilt only after resolving legacy overrides.
+    for p in ab.role_paths(fresh_state):
+        files.pop(p)
+        fresh_state['bootstrap_files'].pop(p)
     local_files, retained = set(), []
     for group, dest in GROUPS.items():
         folder = root / '.claude' / group
@@ -193,9 +197,12 @@ def migration_plan(args, root):
     sources = {p: files[ab.destination(p)][0] for p in list(fresh_state['source_files']) + sorted(local_files)}
     outputs, receipt = ab.context(config, sources, files['.AI/START.md'][0], json.loads(files[ab.POLICY][0]))
     for p, data in outputs.items():
-        files[p] = (data, 0o644)
+        files[p] = (data, ab.output_mode(p))
+        if p.startswith(ab.ROLE_VIEW):
+            fresh_state['bootstrap_files'][p] = ab.sha(data)
     fresh_state['bootstrap_files']['.AI/START.md'] = ab.sha(files['.AI/START.md'][0])
     fresh_state['context'] = receipt
+    links.update(ab.links_for(fresh_state))
     fresh_state['migration'] = {'schema_version': 1, 'backup': BACKUP, 'retained': sorted(set(retained)), 'archives': archive_inputs}
     before_ignore = ab.descriptor(root, '.gitignore')
     ignore = ab.read_file(root, '.gitignore') if before_ignore else b''
@@ -298,7 +305,7 @@ def validate_journal(journal):
                 raise Invalid('Invalid migration directory descriptor')
             directories.add(rel)
         if kind == 'link':
-            links = {**ab.LINKS, '.claude/agent-memory': '../.AI/memory/agent-memory'}
+            links = {**ab.links_for(state), '.claude/agent-memory': '../.AI/memory/agent-memory'}
             if rel not in links or links[rel] != after.get('target') or before is not None:
                 raise Invalid('Unsafe compatibility link')
         elif kind == 'file':
@@ -318,7 +325,7 @@ def validate_journal(journal):
     if not required_dirs <= directories:
         raise Invalid('Missing mandatory migration directory')
     planned_links = {s['path']: s['after']['target'] for s in steps if s['kind'] == 'link'}
-    if any(planned_links.get(p) != target for p, target in ab.LINKS.items()):
+    if any(planned_links.get(p) != target for p, target in ab.links_for(state).items()):
         raise Invalid('Missing mandatory compatibility link')
     recorded_archives = {s['path']: s['receipt'] for s in steps if s['kind'] == 'move'}
     migration = state.get('migration')
@@ -340,6 +347,8 @@ def validate_journal(journal):
         raise Invalid('Missing migration source payload')
     sources = {p: payload(file_steps[ab.destination(p)]) for p in source_paths}
     outputs, receipt = ab.context(config, sources, payload(file_steps['.AI/START.md']), json.loads(payload(file_steps[ab.POLICY])))
+    if any(file_steps[p]['after']['mode'] != 0o600 for p in ab.role_paths(state)):
+        raise Invalid('Invalid native role mode')
     if receipt != state['context'] or any(payload(file_steps[p]) != data for p, data in outputs.items()):
         raise Invalid('Migration context receipt differs from source generation')
 

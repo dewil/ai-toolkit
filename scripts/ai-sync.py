@@ -143,6 +143,27 @@ def healthy(root):
     return ab.check(root)
 
 
+def role_switch(old, state):
+    ab.guard_profiles(old['context'], state['context'])
+    before, after = ab.links_for(old)[ab.ROLE_LINK], ab.links_for(state)[ab.ROLE_LINK]
+    if before == after:
+        return None
+    if after != ab.ROLE_TARGET:
+        raise Invalid('Cannot downgrade the native role layout')
+    return {'path': ab.ROLE_LINK, 'before': {'kind': 'link', 'target': before},
+            'after': {'kind': 'link', 'target': after}}
+
+
+def action_order(path, archives):
+    # Materialize all native profiles before the atomic switch. In particular
+    # a crash must never expose an unprofiled role to the old Claude reader.
+    if path in archives:
+        return (0, path)
+    if path.startswith(ab.ROLE_VIEW):
+        return (1, path)
+    return (2 if path == ab.ROLE_LINK else 3, path)
+
+
 def proposal(args, root):
     refuse_other(root)
     if ab.descriptor(root, JOURNAL) is not None:
@@ -293,7 +314,16 @@ def proposal(args, root):
     state['sync'] = {**state.get('sync', {}), 'schema_version': 1, 'managed_start_sha256': ab.sha(start)}
     if retired:
         state['sync']['retired_sources'] = {**prior_retired, **retired}
-    file_changes.update({START: (start, 0o644), **{p: (v, 0o644) for p, v in outputs.items()}})
+    switch = role_switch(old, state)
+    if switch:
+        if ab.descriptor(root, ab.ROLE_VIEW[:-1]) is not None:
+            raise Invalid('Native role output directory already exists')
+        changes.append({'canonical': ab.ROLE_LINK, 'path': ab.ROLE_LINK, 'class': 'switch-role-view'})
+    ab.check_role_tree(root, state)
+    for path in ab.role_paths(state) - ab.role_paths(old):
+        if ab.descriptor(root, path) is not None:
+            raise Invalid(f'Native role destination already exists: {path}')
+    file_changes.update({START: (start, 0o644), **{p: (v, ab.output_mode(p)) for p, v in outputs.items()}})
     # Preserve absence of optional metadata on an otherwise identical generation.
     if not state['local_files'] and 'local_files' not in old:
         del state['local_files']
@@ -312,7 +342,11 @@ def proposal(args, root):
             actions.append({'path': path, 'before': None, 'after': {'kind': 'dir'}})
         elif before != {'kind': 'dir'}:
             raise Invalid('Unsafe action parent')
-    for path in sorted(file_changes, key=lambda p: (p == ab.STATE, p not in archive_guards, p)):
+    ordered = [*file_changes, *([ab.ROLE_LINK] if switch else [])]
+    for path in sorted(ordered, key=lambda p: (p == ab.STATE, action_order(p, archive_guards))):
+        if path == ab.ROLE_LINK:
+            actions.append(switch)
+            continue
         if path == ab.STATE:
             # All backups are written before any deletion; state commits last.
             for canonical, receipt in sorted(retired.items()):
@@ -377,6 +411,9 @@ def validate_future(root, journal):
                 raise Invalid('Unapproved deletion')
             valid_descriptor(a['before'])
             continue
+        if path == ab.ROLE_LINK:
+            # Validated against both states and the exact operation below.
+            continue
         valid_descriptor(a['after'], True)
         if a['before'] is not None:
             valid_descriptor(a['before'])
@@ -405,6 +442,17 @@ def validate_future(root, journal):
     if any(type(old.get(k)) is not int for k in ('schema_version', 'layout_version')):
         raise Invalid('Original state versions must be integers')
     ab.validate_state(old, config)
+    switch = role_switch(old, state)
+    if pending.get(ab.ROLE_LINK) != switch:
+        raise Invalid('Unexpected or missing role switch')
+    ab.check_role_tree(root, state)
+    for path in ab.role_paths(state):
+        change = pending.get(path)
+        if change:
+            prior = old['context']['outputs'].get(path)
+            before = {'kind': 'file', 'mode': 0o600, 'sha256': prior} if prior else None
+            if change['before'] != before:
+                raise Invalid('Native role ownership drift')
     if pending[ab.STATE]['before']['sha256'] != ab.sha(old_bytes):
         raise Invalid('Original state receipt differs')
     external = ab.external_tool_paths(state)
@@ -489,13 +537,15 @@ def validate_future(root, journal):
     intent = ab.json_file(root, ab.INTENT)
     forbidden = set(intent['local_only']) | set(intent['skip_sync']) | set(intent['overrides'])
     allowed = {ab.destination(p) for p in state['source_files'] if p not in forbidden | external} | {START, ab.STATE, *outputs, *archives}
+    if switch:
+        allowed.add(ab.ROLE_LINK)
     parents = {str(parent) for p in allowed for parent in PurePosixPath(p).parents if str(parent) != '.'}
     # Parent directory actions intentionally precede their descendants. Validate
     # collisions among approved file destinations; directories must be exact
     # parents of these validated destinations (checked below).
     ab.validate_paths(allowed)
     expected_order = sorted((p for p in pending if pending[p]['after'] and pending[p]['after']['kind'] == 'dir'), key=lambda p: (p.count('/'), p))
-    expected_order += sorted((p for p in pending if pending[p]['after'] and pending[p]['after']['kind'] == 'file' and p != ab.STATE), key=lambda p: (p not in archives, p))
+    expected_order += sorted((p for p in pending if pending[p]['after'] and pending[p]['after']['kind'] in ('file', 'link') and p != ab.STATE), key=lambda p: action_order(p, archives))
     expected_order += sorted(retired_destinations)
     expected_order.append(ab.STATE)
     if list(pending) != expected_order:
@@ -507,7 +557,9 @@ def validate_future(root, journal):
         elif a['after']['kind'] == 'dir':
             if path not in parents:
                 raise Invalid('Unapproved parent')
-        elif path not in allowed or (path not in archives and a['after']['mode'] != (0o755 if path.startswith('scripts/') else 0o644)):
+        elif path == ab.ROLE_LINK:
+            continue
+        elif path not in allowed or (path not in archives and a['after']['mode'] != (0o755 if path.startswith('scripts/') else ab.output_mode(path))):
             raise Invalid('Unapproved action')
     guards = journal.get('inputs')
     if not isinstance(guards, dict) or set(guards) & set(pending):
@@ -522,7 +574,8 @@ def validate_future(root, journal):
     for a in actions:
         if ab.descriptor(root, a['path']) not in (a['before'], a['after']):
             raise Invalid(f'Action drift: {a["path"]}')
-    ab.assert_links(root)
+    # During replay the cutover may already have completed before state commit.
+    ab.assert_links(root, state if switch and ab.descriptor(root, ab.ROLE_LINK) == switch['after'] else old)
     ab.private_tracked(root)
     ab.private_ignored(root)
     return state
@@ -537,6 +590,16 @@ def install_action(root, action):
     if after is None:
         target.unlink()
         ab.sync_dir(target.parent)
+    elif path == ab.ROLE_LINK:
+        temporary = target.parent / ('.agents-' + uuid.uuid4().hex)
+        temporary.symlink_to(ab.ROLE_TARGET, target_is_directory=True)
+        try:
+            if ab.descriptor(root, path) != action['before']:
+                raise Invalid('Role link changed during sync')
+            os.replace(temporary, target)
+            ab.sync_dir(target.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
     elif after['kind'] == 'dir':
         target.mkdir()
         ab.sync_dir(target.parent)
@@ -547,8 +610,11 @@ def install_action(root, action):
 
 
 def finish(root, journal, replay=False):
-    validate_future(root, journal)
+    state = validate_future(root, journal)
     for action in journal['actions']:
+        if action['path'] in (ab.ROLE_LINK, ab.STATE):
+            ab.check_role_tree(root, state)
+            ab.assert_outputs_for_roles(root, state)
         # Recheck retained inputs before each step, including the state commit.
         for path, desc in journal['inputs'].items():
             if ab.descriptor(root, path) != desc:
