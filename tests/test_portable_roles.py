@@ -293,6 +293,18 @@ sys.exit(main(sys.argv[3:]))
                                        target, verb, "--root", str(self.proj), *extra],
                                       capture_output=True, timeout=60)
                 self.assertEqual(proc.returncode, 79, proc.stderr)
+                # A local role arriving during downtime must stop replay before
+                # any write. Resolve the collision only in this test fixture.
+                from test_ai_bootstrap import snapshot
+                for folder in (self.roles(), self.proj / ".AI/claude-roles"):
+                    with self.subTest(extra=folder.name):
+                        extra_role = folder / "extra.md"
+                        extra_role.write_bytes(b"Unregistered local role")
+                        before = snapshot(self.proj)
+                        refusal = run(script, "recover", self.proj)
+                        self.assertNotEqual(refusal.returncode, 0)
+                        self.assertEqual(before, snapshot(self.proj))
+                        extra_role.rename(self.tmp / (phase + "-" + folder.name + ".saved"))
                 self.ok(run(script, "recover", self.proj))
                 self.ok(run(script, "check", self.proj))
                 self.assert_roles_current()
