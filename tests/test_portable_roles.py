@@ -300,6 +300,71 @@ sys.exit(main(sys.argv[3:]))
                     if path.stem not in NATIVE:
                         self.assertEqual((self.native() / path.name).read_bytes(), path.read_bytes())
 
+    def _override_case(self, first, second):
+        self.install(self.legacy_bundle())
+        intent = self.proj / ".AI/canon/canon.intent.yaml"
+        data = json.loads(intent.read_text(encoding="utf-8"))
+        data.setdefault("overrides", []).append("agents/debugger.md")
+        intent.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        head = {"name": "name: debugger\n", "description": "description: Local synthetic debugger\n"}
+        def make(body):
+            return ("---\n" + head[first] + head[second] + "---\n" + body).encode("utf-8")
+        src, view = self.roles() / "debugger.md", self.native() / "debugger.md"
+        src.write_bytes(make("Local body one.\n"))
+        self.sync_apply()
+        self.assertEqual(self.plan()["status"], "up-to-date")
+        for expected in (make("Local body one.\n"), make("Local body two.\n")):
+            if expected != src.read_bytes():
+                src.write_bytes(expected)
+                self.ok(run("ai-bootstrap.py", "build", self.proj))
+            for _ in range(2):
+                self.ok(run("ai-bootstrap.py", "check", self.proj))
+                self.ok(run("ai-bootstrap.py", "build", self.proj))
+                self.assertEqual(src.read_bytes(), expected)
+                self.assertEqual(view.read_bytes(), expected)
+        text = view.read_text(encoding="utf-8")
+        self.assertNotIn("tools:", text)
+        self.assertNotIn("model:", text)
+        self.assertIn("tools", (self.native() / "code-reviewer.md").read_text(encoding="utf-8"))
+        self.assertNotIn("tools:", (self.roles() / "code-reviewer.md").read_text(encoding="utf-8"))
+
+    def test_override_name_description_order_is_preserved_byte_for_byte(self):
+        self._override_case("name", "description")
+
+    def test_override_description_name_order_is_preserved_byte_for_byte(self):
+        self._override_case("description", "name")
+
+    def test_migration_preserves_local_two_field_role(self):
+        import test_ai_migrate
+        legacy = test_ai_migrate.AiMigrationContract()
+        legacy.setUp()
+        self.addCleanup(legacy.doCleanups)
+        self.proj = legacy.root
+        data = b"---\nname: debugger\ndescription: Local role\n---\nOnly diagnose.\n"
+        (self.native() / "debugger.md").write_bytes(data)
+        self.ok(run("ai-migrate.py", "apply", self.proj, "--bundle", str(ROOT),
+                    "--types", "coding", "--project-id", str(uuid.uuid4())))
+        self.ok(run("ai-migrate.py", "check", self.proj))
+        self.assertEqual((self.native() / "debugger.md").read_bytes(), data)
+        self.assertEqual((self.roles() / "debugger.md").read_bytes(), data)
+
+    def test_both_overrides_after_adoption(self):
+        self.install(ROOT)
+        intent = self.proj / ".AI/canon/canon.intent.yaml"
+        data = json.loads(intent.read_text())
+        data["overrides"] = ["agents/" + name + ".md" for name in NATIVE]
+        intent.write_text(json.dumps(data))
+        expected = {}
+        for name in NATIVE:
+            p = self.roles() / (name + ".md")
+            expected[name] = p.read_bytes() + b"\nLocal body.\n"
+            p.write_bytes(expected[name])
+        self.sync_apply()
+        for name in NATIVE:
+            self.assertEqual((self.native() / (name + ".md")).read_bytes(), expected[name])
+        self.ok(run("ai-bootstrap.py", "check", self.proj))
+        self.assertEqual(self.plan()["status"], "up-to-date")
+
     def test_unexpected_link_target_refused(self):
         self.install(self.legacy_bundle())
         elsewhere = self.tmp / "elsewhere"
