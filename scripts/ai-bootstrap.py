@@ -506,17 +506,21 @@ ROLE_PROFILES = {
 }
 
 
-def role_views(sources):
+def project_roles(intent):
+    """Ownership is declared in the existing registry, never inferred from YAML."""
+    return set(ROLE_PROFILES).intersection(intent['overrides'] + intent['local_only'])
+
+
+def role_views(sources, owned):
     """Render the two-field portable contract. Preserve existing native roles verbatim."""
     rendered = {}
     for key, profile in ROLE_PROFILES.items():
-        if key not in sources:
+        if key not in sources or key in owned:
             continue
         data = sources[key]
         newline = b'\r\n' if data.startswith(b'---\r\n') else b'\n'
         header, sep, body = data.partition(newline + b'---' + newline)
-        # Native overrides need not declare tools. Keep their original bytes,
-        # including CRLF. A previously portable entry cannot change formats.
+        # An older upstream bundle may already contain the native profile.
         if sep and any(not line.startswith((b'name:', b'description:'))
                        for line in header.splitlines()[1:] if line.strip()):
             continue
@@ -526,14 +530,17 @@ def role_views(sources):
                 rb'[^\r\n]+', header[len(prefix):]) or not body.strip():
             raise Invalid(f'Expected name, one-line description and body: {key}')
         rendered[key] = (header + b'\n' + profile).replace(b'\n', newline) + sep + body
-    if not rendered:
+    if not rendered and not owned:
         return {}
     return {ROLE_VIEW + k[len('agents/'):]: rendered.get(k, v)
             for k, v in sources.items() if k.startswith('agents/')}
 
 
-def guard_profiles(old, current):
-    if not set(old.get('portable_roles', [])) <= set(current.get('portable_roles', [])):
+def guard_profiles(old, current, *, sync=False):
+    if not sync and old.get('project_roles', []) != current.get('project_roles', []):
+        raise Invalid('Role ownership changes require sync')
+    protected = set(old.get('portable_roles', [])) - set(current.get('project_roles', []))
+    if not protected <= set(current.get('portable_roles', [])):
         raise Invalid('Cannot replace a portable role with a native profile')
 
 
@@ -568,7 +575,7 @@ def check_role_tree(root, state):
                     raise Invalid(f'Unregistered role path: {folder}{rel}; reconcile before sync')
 
 
-def context(config, sources, start, policy):
+def context(config, sources, start, policy, *, intent=None):
     mandatory = policy.get('mandatory')
     limit = policy.get('max_bytes')
     if (policy.get('schema_version', 1) != 1 or
@@ -589,7 +596,8 @@ def context(config, sources, start, policy):
     data = text.encode()
     if len(data) > limit:
         raise Invalid(f'Context exceeds budget: {len(data)} > {limit} bytes')
-    outputs = role_views(sources)
+    owned = project_roles(intent) if intent is not None else set()
+    outputs = role_views(sources, owned)
     adapted = sorted(key for key in ROLE_PROFILES if key in sources and
                      outputs.get(ROLE_VIEW + Path(key).name, sources[key]) != sources[key])
     if set(config['adapters']) & {'codex', 'kimi'}:
@@ -599,6 +607,8 @@ def context(config, sources, start, policy):
     fingerprint = sha(encoded({'config': config, 'policy': policy, 'start': sha(start),
                                'sources': {p: sha(v) for p, v in sources.items()}}))
     receipt = {'inputs_sha256': fingerprint, 'outputs': {p: sha(v) for p, v in outputs.items()}}
+    if owned:
+        receipt['project_roles'] = sorted(owned)
     if adapted:
         receipt['portable_roles'] = adapted
     return outputs, receipt
@@ -881,13 +891,16 @@ def validate_state(state, config=None):
     if 'claude' in config['adapters']:
         expected.add('CLAUDE.md')
     if isinstance(ctx, dict) and isinstance(ctx.get('outputs'), dict):
-        names = ctx.get('portable_roles', [])
-        if (not isinstance(names, list) or not all(isinstance(n, str) and n in ROLE_PROFILES
-                and (n in files or n in local_files) for n in names)
-                or names != sorted(set(names)) or bool(names) != bool(role_paths(state))):
-            raise Invalid('Invalid portable role receipt')
-    if isinstance(ctx, dict) and isinstance(ctx.get('outputs'), dict) and role_paths(state):
-        expected.update(ROLE_VIEW + p[len('agents/'):] for p in [*files, *local_files] if p.startswith('agents/'))
+        owned = ctx.get('project_roles', [])
+        portable = ctx.get('portable_roles', [])
+        for group in (owned, portable):
+            if (not isinstance(group, list) or not all(isinstance(n, str) and n in ROLE_PROFILES
+                    and (n in files or n in local_files) for n in group) or group != sorted(set(group))):
+                raise Invalid('Invalid role receipt')
+        if set(owned) & set(portable) or set(portable) & set(local_files):
+            raise Invalid('Ambiguous native role ownership')
+        if owned or portable:
+            expected.update(ROLE_VIEW + p[len('agents/'):] for p in [*files, *local_files] if p.startswith('agents/'))
     if (not isinstance(ctx, dict) or not isinstance(ctx.get('outputs'), dict) or
             set(ctx['outputs']) != expected or
             not re.fullmatch(r'[0-9a-f]{64}', str(ctx.get('inputs_sha256', ''))) or
@@ -909,7 +922,8 @@ def current_context(root, state):
         else:
             sources[path] = read_file(root, data['path'])
     sources.update({p: read_file(root, destination(p)) for p in state.get('local_files', [])})
-    return context(json_file(root, PROJECT), sources, read_file(root, '.AI/START.md'), json_file(root, POLICY))
+    return context(json_file(root, PROJECT), sources, read_file(root, '.AI/START.md'),
+                   json_file(root, POLICY), intent=json_file(root, INTENT))
 
 
 def assert_outputs_for_roles(root, state):
@@ -1108,8 +1122,11 @@ def validate_future(root, journal):
     if ROLE_LINK in pending and pending[ROLE_LINK]['after']['target'] != links_for(state)[ROLE_LINK]:
         raise Invalid('Unexpected native role link')
     if role_paths(state) or any(p.startswith(ROLE_VIEW) for p in pending):
+        owned = project_roles(json.loads(future_bytes(INTENT)))
+        if sorted(owned) != state['context'].get('project_roles', []):
+            raise Invalid('Role ownership differs from intent')
         actual = role_views({p: future_bytes(destination(p)) for p in
-                             [*state['source_files'], *state.get('local_files', [])] if p.startswith('agents/')})
+                             [*state['source_files'], *state.get('local_files', [])] if p.startswith('agents/')}, owned)
         if set(actual) != role_paths(state) or any(future_bytes(p) != data for p, data in actual.items()):
             raise Invalid('Native role output differs from shared sources')
         prior = load_state(root) if descriptor(root, STATE) else None

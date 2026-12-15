@@ -195,7 +195,7 @@ def migration_plan(args, root):
     intent['overrides'] = sorted(set(retained))
     files[ab.INTENT] = (ab.encoded(intent), 0o644)
     sources = {p: files[ab.destination(p)][0] for p in list(fresh_state['source_files']) + sorted(local_files)}
-    outputs, receipt = ab.context(config, sources, files['.AI/START.md'][0], json.loads(files[ab.POLICY][0]))
+    outputs, receipt = ab.context(config, sources, files['.AI/START.md'][0], json.loads(files[ab.POLICY][0]), intent=intent)
     for p, data in outputs.items():
         files[p] = (data, ab.output_mode(p))
         if p.startswith(ab.ROLE_VIEW):
@@ -346,7 +346,11 @@ def validate_journal(journal):
     if any(ab.destination(p) not in file_steps for p in source_paths):
         raise Invalid('Missing migration source payload')
     sources = {p: payload(file_steps[ab.destination(p)]) for p in source_paths}
-    outputs, receipt = ab.context(config, sources, payload(file_steps['.AI/START.md']), json.loads(payload(file_steps[ab.POLICY])))
+    intent = json.loads(payload(file_steps[ab.INTENT]))
+    if intent['overrides'] != retained or intent['local_only'] != local_files:
+        raise Invalid('Migration ownership differs from preserved sources')
+    outputs, receipt = ab.context(config, sources, payload(file_steps['.AI/START.md']),
+                                   json.loads(payload(file_steps[ab.POLICY])), intent=intent)
     if any(file_steps[p]['after']['mode'] != 0o600 for p in ab.role_paths(state)):
         raise Invalid('Invalid native role mode')
     if receipt != state['context'] or any(payload(file_steps[p]) != data for p, data in outputs.items()):

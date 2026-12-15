@@ -144,7 +144,7 @@ def healthy(root):
 
 
 def role_switch(old, state):
-    ab.guard_profiles(old['context'], state['context'])
+    ab.guard_profiles(old['context'], state['context'], sync=True)
     before, after = ab.links_for(old)[ab.ROLE_LINK], ab.links_for(state)[ab.ROLE_LINK]
     if before == after:
         return None
@@ -306,7 +306,7 @@ def proposal(args, root):
     if new_placement:
         state['tool_placement'] = new_placement
         start += ab.TOOL_GUIDE
-    outputs, ctx = ab.context(config, effective, start, ab.json_file(root, ab.POLICY))
+    outputs, ctx = ab.context(config, effective, start, ab.json_file(root, ab.POLICY), intent=intent)
     canonical = {p: {'sha256': ab.sha(v), 'blob_sha': ab.blob(v)} for p, v in upstream.items()}
     origin['manifest_sha256'] = ab.sha(raw)
     origin['bundle_sha256'] = digest({'sources': canonical, 'start_template': ab.sha(template)})
@@ -531,7 +531,7 @@ def validate_future(root, journal):
         raise Invalid('Future source receipts differ')
     if state.get('sync', {}).get('schema_version') != 1 or state['sync'].get('managed_start_sha256') != ab.sha(future(START)):
         raise Invalid('Future START receipt differs')
-    outputs, ctx = ab.context(config, sources, future(START), ab.json_file(root, ab.POLICY))
+    outputs, ctx = ab.context(config, sources, future(START), ab.json_file(root, ab.POLICY), intent=intent)
     if ctx != state['context'] or any(future(p) != v for p, v in outputs.items()):
         raise Invalid('Future context differs')
     intent = ab.json_file(root, ab.INTENT)
@@ -685,7 +685,7 @@ def relocation_proposal(root):
                               if line.rstrip(b'\r\n') not in removed_links) + ab.TOOL_GUIDE
         sources = {p: ab.read_file(root, ab.destination(p))
                    for p in set(files) | set(state.get('local_files', []))}
-        outputs, context = ab.context(config, sources, next_start, ab.json_file(root, ab.POLICY))
+        outputs, context = ab.context(config, sources, next_start, ab.json_file(root, ab.POLICY), intent=intent)
         if any(ab.read_file(root, path) != content for path, content in outputs.items()):
             raise Invalid('Relocation would unexpectedly rewrite a generated entrypoint')
         future['context'] = context
