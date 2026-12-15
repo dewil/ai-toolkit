@@ -239,6 +239,67 @@ class PortableRolesTest(unittest.TestCase):
         self.assert_roles_current()
         self.assertEqual((self.native() / "private.md").read_bytes(), b"# Private role\n")
 
+    def test_native_override_without_tools_is_preserved(self):
+        self.install(self.legacy_bundle())
+        source = self.roles() / "debugger.md"
+        local = b"---\r\nname: debugger\r\ndescription: My role\r\nmodel: opus\r\n---\r\nKeep this.\r\n"
+        source.write_bytes(local)
+        intent = self.proj / ".AI/canon/canon.intent.yaml"
+        data = json.loads(intent.read_text())
+        data["overrides"].append("agents/debugger.md")
+        intent.write_text(json.dumps(data))
+        self.sync_apply()
+        self.assertEqual(source.read_bytes(), local)
+        self.assertEqual((self.native() / source.name).read_bytes(), local)
+        self.ok(run("ai-bootstrap.py", "check", self.proj))
+
+    def test_interrupted_role_replace_recovers(self):
+        # A process killed before rename does not execute Python finally blocks.
+        inject = """
+import os, sys, runpy
+main = runpy.run_path(sys.argv[1])['main']
+original = os.replace
+def stop(src, dst):
+    if str(dst).endswith(sys.argv[2]):
+        os._exit(79)
+    return original(src, dst)
+os.replace = stop
+sys.exit(main(sys.argv[3:]))
+"""
+        for phase in ("apply", "build", "sync", "migration"):
+            with self.subTest(phase=phase):
+                self.proj = self.tmp / ("case-" + phase)
+                self.proj.mkdir()
+                script, verb = "ai-bootstrap.py", "apply"
+                extra = ["--bundle", str(ROOT), "--types", "coding", "--project-id", str(uuid.uuid4())]
+                target = "/.AI/claude-roles/debugger.md"
+                if phase == "build":
+                    self.install(ROOT)
+                    with (self.roles() / "debugger.md").open("a") as out:
+                        out.write("\nLocal change.\n")
+                    verb, extra = "build", []
+                elif phase == "sync":
+                    self.install(self.legacy_bundle())
+                    script = "ai-sync.py"
+                    target = "/.AI/roles/debugger.md"
+                    extra = ["--bundle", str(ROOT), "--expect-plan", self.plan()["plan_sha256"]]
+                elif phase == "migration":
+                    import test_ai_migrate
+                    legacy = test_ai_migrate.AiMigrationContract()
+                    legacy.setUp()
+                    self.addCleanup(legacy.doCleanups)
+                    self.proj, script = legacy.root, "ai-migrate.py"
+                proc = subprocess.run([sys.executable, "-B", "-c", inject, str(ROOT / "scripts" / script),
+                                       target, verb, "--root", str(self.proj), *extra],
+                                      capture_output=True, timeout=60)
+                self.assertEqual(proc.returncode, 79, proc.stderr)
+                self.ok(run(script, "recover", self.proj))
+                self.ok(run(script, "check", self.proj))
+                self.assert_roles_current()
+                for path in self.roles().glob("*.md"):
+                    if path.stem not in NATIVE:
+                        self.assertEqual((self.native() / path.name).read_bytes(), path.read_bytes())
+
     def test_unexpected_link_target_refused(self):
         self.install(self.legacy_bundle())
         elsewhere = self.tmp / "elsewhere"
