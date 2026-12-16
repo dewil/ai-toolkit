@@ -21,7 +21,7 @@ description: "Отправить сообщение в Telegram-чат от им
 
 ## Выбор owner или direct
 
-[Перевод клиента с direct на owner](../../docs/telegram-session-owner.md#перевод-клиента-с-direct-на-owner). В установленном проекте возьми `docs/telegram-session-owner.md` из закреплённого HTTPS-источника `source.base` в `.AI/canon/canon.state.json` или из того же предоставленного снимка. Сверь версию клиента с работающим шлюзом. При отказе `DIRECT_DISABLED` запроси разрешённый маршрут, не меняй маркер. Если ссылка на соседний навык не открывается, найди `telegram-snapshot` в каталоге `.AI/START.md` и открой `.AI/skills/telegram-snapshot/SKILL.md`. Если нужных материалов нет, приостанови переход.
+Раздел «Перевод клиента с direct на owner» в `docs/telegram-session-owner.md`. Возьми документ из того же предоставленного снимка или закреплённой ревизии HTTPS-источника по `.AI/canon/canon.state.json` (`source.base` и `source.commit_sha`). Сверь версию клиента с работающим шлюзом. При отказе `DIRECT_DISABLED` запроси разрешённый маршрут, не меняй маркер. Если ссылка на соседний навык не открывается, найди `telegram-snapshot` в каталоге `.AI/START.md` и открой `.AI/skills/telegram-snapshot/SKILL.md`. Если нужных материалов нет, приостанови переход.
 
 До авторизации проверь `.telegram-snapshot.json`: `owner_config` (карта account -> owner_root) или `owner_root` включает owner-режим. `--owner-config PATH` или `--owner-root PATH` заменяет оба проектных поля целиком, включая конфликт в перекрытом файле. Оба поля в выбранном источнике, пустое значение или битый конфиг дают `INVALID_CONFIG/2`. Без маршрута прежний direct доступен только при отдельном разрешении и отсутствии запрета. Один экземпляр owner обслуживает один account; send выбирает account из chats[label], send-one из `--account` (по умолчанию default).
 
@@ -29,7 +29,7 @@ description: "Отправить сообщение в Telegram-чат от им
 
 Общий порядок отправки, проверки статуса и восстановления по UUID описан в [правиле Telegram-шлюза](../../rules/telegram-gateway-client.md). Код 3 применяется при конфликте темпа у отправки на точное время. Код 6 указывает на круглую минуту. `--request-id` сохраняет исходный UUID для той же заявки. Прозрачная обертка передает исходные потоки и код выхода клиента. Для shell подходит `exec`. При дополнительной обработке явно сохрани код под `set -e`.
 
-Установка, реестр, права, systemd и откат: [telegram-session-owner.md](../../docs/telegram-session-owner.md). Авторизацию и ремонт session из direct-инструкций ниже выполняют при остановленном owner этого account и остановленных direct-пользователях той же session.
+Установка, реестр, права, systemd и откат: `docs/telegram-session-owner.md`. Авторизацию и ремонт session из direct-инструкций ниже выполняют при остановленном owner этого account и остановленных direct-пользователях той же session.
 
 ## Обязательный гейт отправки
 
