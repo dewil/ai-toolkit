@@ -68,7 +68,8 @@ For multi-step tasks, state a brief plan:
 
 Strong success criteria let you loop independently. Weak criteria ("make it work") require constant clarification.
 
-**Verification means an artifact, not a re-read.** A test that runs, a command whose exit code you check, a diff compared against the spec - that is verification. Re-reading your own output to double-check it, or handing work you just finished to a subagent for review, is not: the model already verifies itself, and a second pass of the same kind burns tokens without changing the outcome. If you cannot name the artifact that proves a step is done, the criterion is still weak - fix the criterion instead of adding a review step.
+**Use observable evidence.** Check the exit status and result of a command, run a test, or compare the diff against the specification. Re-reading your output or requesting another opinion alone cannot establish that the criterion passed. Keep required independent review and blind tests. Record their scope, evidence and limits.
+
 
 ---
 
