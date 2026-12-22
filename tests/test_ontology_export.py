@@ -266,5 +266,55 @@ class OntologyExportContract(unittest.TestCase):
         self.plan(ok=False)
 
 
+    def test_check_pinned_digest_and_plan(self):
+        self.document(body="# Example\n\n| A | B |\n|---|---|\n| value | example |\n")
+        bundle = self.build()
+        self.assertIn("A — value", bundle['sections'][0]['text'])
+        manifest = self.out / "manifest.json"
+        digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        args = ["check", "--bundle", self.out]
+        self.assertEqual(json.loads(self.cli(*args).stdout)["digest"], digest)
+        self.cli(*args, "--expect", digest)
+        self.cli(*args, "--expect", "0"*64, ok=False)
+        plan = json.loads(self.cli("plan", "--bundle", self.out, "--target", "asana").stdout)
+        self.assertEqual(plan["digest"], digest)
+        self.assertNotEqual(plan["preview_digest"], digest)
+        bundle["sections"][0]["title"] = "Other"
+        manifest.write_text(json.dumps(bundle, sort_keys=True, ensure_ascii=False, separators=(",",":")))
+        (self.out / "manifest.sha256").write_text(hashlib.sha256(manifest.read_bytes()).hexdigest()+"\n")
+        self.cli(*args, "--expect", digest, ok=False)
+
+    def test_single_section(self):
+        self.document("a.md")
+        self.document("b.md")
+        self.cli("build", "--source", self.source, "--out", self.out, "--section", "b.md")
+        self.assertEqual([x["id"] for x in json.loads((self.out/"manifest.json").read_text())["sections"]], ["b.md"])
+
+    def test_unsupported_inclusion_and_renderer(self):
+        for text in ["![[another]]","![hidden](secret.png)","```plantuml\n@startuml\n@enduml\n```"]:
+            self.document(body="# Note\n\n"+text)
+            r=self.cli("build","--source",self.source,"--out",self.out,ok=False)
+            if "plantuml" in text:
+                self.assertIn("PlantUML",r.stderr)
+                self.assertNotIn("--mermaid-js",r.stderr)
+            self.assertFalse(self.out.exists())
+
+    @unittest.skipUnless(os.environ.get("ONTOLOGY_MERMAID_JS"),"local Mermaid library not configured")
+    def test_native_diagram_and_pdf(self):
+        self.document(body="# Тема\n\n```mermaid\nflowchart TD\n a[Заказ] -->|содержит| b[Строка]\n```\n")
+        self.cli("build","--source",self.source,"--out",self.out,"--target","pdf",
+                 "--mermaid-js",os.environ["ONTOLOGY_MERMAID_JS"])
+        m=json.loads((self.out/"manifest.json").read_bytes())
+        self.assertTrue((self.out/m["pdf"]["name"]).read_bytes().startswith(b"%PDF-"))
+        img,=self.out.glob("*.png")
+        self.assertTrue(img.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertIn(img.name,m["sections"][0]["text"])
+        self.assertEqual(len(json.loads(self.plan().stdout)["messages"]),1)
+        self.cli("plan","--bundle",self.out,"--target","pdf")
+        img.write_bytes(b"corrupt")
+        self.cli("check","--bundle",self.out,ok=False)
+
+
+
 if __name__ == "__main__":
     unittest.main()
