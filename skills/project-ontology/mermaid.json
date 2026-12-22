@@ -1,0 +1,34 @@
+{
+  "theme": "redux-dark-color",
+  "look": "classic",
+  "layout": "dagre",
+  "themeVariables": {
+    "fontFamily": "Arial, sans-serif",
+    "fontSize": "16px",
+    "noteBkgColor": "#4a4426",
+    "noteTextColor": "#f3eac2",
+    "noteBorderColor": "#8a7d3a",
+    "taskTextDarkColor": "#f0f0f0",
+    "todayLineColor": "#ffffff"
+  },
+  "flowchart": {
+    "curve": "basis",
+    "htmlLabels": true,
+    "nodeSpacing": 45,
+    "rankSpacing": 55,
+    "padding": 12
+  },
+  "sequence": {
+    "mirrorActors": true
+  },
+  "gantt": {
+    "barHeight": 26,
+    "barGap": 7,
+    "fontSize": 14,
+    "sectionFontSize": 15,
+    "leftPadding": 170,
+    "gridLineStartPadding": 45,
+    "topAxis": true
+  },
+  "themeCSS": ".section{opacity:.26!important}.section0{fill:#8f7fd6!important}.section1{fill:#3fa7a0!important}.section2{fill:#b09a5a!important}.section3{fill:#7f93ad!important}\nrect.task{fill:#55595c!important;stroke:#9aa0a6!important}\nrect.task[class*=active]{fill:#205da8!important;stroke:#7db4f5!important}\nrect.task[id*=wait]{fill:#924909!important;stroke:#ffbd66!important}\nrect.task[class*=crit],rect.task[class*=Crit]{fill:#ab3029!important;stroke:#ff9087!important}\nrect.task[class*=done]{fill:#22603c!important;stroke:#73cf93!important}\nrect.task[class*=doneCrit]{stroke:#ff655c!important;stroke-width:3px!important}\n.taskText,.taskTextOutsideLeft,.taskTextOutsideRight,.sectionTitle,.titleText{fill:#fafafa!important} .grid text{font-size:12px!important;fill:#fafafa!important}\n.today{stroke:#fff!important}"
+}

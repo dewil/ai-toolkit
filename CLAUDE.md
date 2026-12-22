@@ -96,6 +96,7 @@
 @./rules/karpathy-guidelines.md
 @./rules/subagents-usage.md
 @./rules/docs-maintenance.md
+@./rules/diagrams.md
 @./rules/typography-ru.md
 @./rules/compact-results.md
 @./rules/task-cost.md
