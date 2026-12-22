@@ -13,7 +13,6 @@
   },
   "flowchart": {
     "curve": "basis",
-    "htmlLabels": true,
     "nodeSpacing": 45,
     "rankSpacing": 55,
     "padding": 12
@@ -30,5 +29,6 @@
     "gridLineStartPadding": 45,
     "topAxis": true
   },
-  "themeCSS": ".section{opacity:.26!important}.section0{fill:#8f7fd6!important}.section1{fill:#3fa7a0!important}.section2{fill:#b09a5a!important}.section3{fill:#7f93ad!important}\nrect.task{fill:#55595c!important;stroke:#9aa0a6!important}\nrect.task[class*=active]{fill:#205da8!important;stroke:#7db4f5!important}\nrect.task[id*=wait]{fill:#924909!important;stroke:#ffbd66!important}\nrect.task[class*=crit],rect.task[class*=Crit]{fill:#ab3029!important;stroke:#ff9087!important}\nrect.task[class*=done]{fill:#22603c!important;stroke:#73cf93!important}\nrect.task[class*=doneCrit]{stroke:#ff655c!important;stroke-width:3px!important}\n.taskText,.taskTextOutsideLeft,.taskTextOutsideRight,.sectionTitle,.titleText{fill:#fafafa!important} .grid text{font-size:12px!important;fill:#fafafa!important}\n.today{stroke:#fff!important}"
+  "themeCSS": ".section{opacity:.26!important}.section0{fill:#8f7fd6!important}.section1{fill:#3fa7a0!important}.section2{fill:#b09a5a!important}.section3{fill:#7f93ad!important}\nrect.task[transform-origin]{fill:#55595c!important;stroke:#9aa0a6!important}\nrect.task[transform-origin][class*=active]{fill:#205da8!important;stroke:#7db4f5!important}\nrect.task[transform-origin][id^=wait],rect.task[transform-origin][id*=\"-wait\"]{fill:#924909!important;stroke:#ffbd66!important}\nrect.task[transform-origin][class*=crit],rect.task[transform-origin][class*=Crit]{fill:#ab3029!important;stroke:#ff9087!important}\nrect.task[transform-origin][class*=done]{fill:#22603c!important;stroke:#73cf93!important}\nrect.task[transform-origin][class*=doneCrit]{stroke:#ff655c!important;stroke-width:3px!important}\n.taskText,.taskTextOutsideLeft,.taskTextOutsideRight,.sectionTitle,.titleText{fill:#fafafa!important} .grid text{font-size:12px!important;fill:#fafafa!important}\n.today{stroke:#fff!important}",
+  "htmlLabels": true
 }
