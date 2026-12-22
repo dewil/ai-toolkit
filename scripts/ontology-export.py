@@ -147,6 +147,7 @@ class Browser:
         return raw
 
     def pdf(self, html):
+        self.js("document.documentElement.lang='ru';document.title='Онтология проекта';true")
         self.js('document.body.removeAttribute("style");document.body.innerHTML='+json.dumps(html)+';true')
         self.js('Promise.all([...document.images].map(x=>x.decode()).concat([document.fonts.ready])).then(()=>true)')
         payload=self.call('Page.printToPDF',printBackground=True,preferCSSPageSize=True)
@@ -297,7 +298,9 @@ def formatted(rows):
 
 
 def render(bundle,sections,target,lib):
-    need=any(k in ('mermaid','plantuml') for s in sections for k,_ in s['chunks'])
+    require(not any(k=='plantuml' for s in sections for k,_ in s['chunks']),
+            'PlantUML needs an approved local renderer')
+    need=any(k=='mermaid' for s in sections for k,_ in s['chunks'])
     require(not need or lib,'provide --mermaid-js for diagrams')
     if lib:
         require(lib.resolve()==lib.absolute() and lib.stat().st_size<=10000000)
@@ -324,8 +327,6 @@ def render(bundle,sections,target,lib):
                     text.append(line[0])
                     html.append(line[1])
                     continue
-                if kind=='plantuml':
-                    raise Invalid('PlantUML needs an approved local renderer')
                 if kind=='mermaid':
                     n+=1
                     counter+=1
@@ -335,10 +336,11 @@ def render(bundle,sections,target,lib):
                         raise Invalid(f'diagram {counter}: {err}') from err
                     name=f'{prefix[:12]}-diagram-{n:03}.png'
                     s['files'].append(artifact(name,png))
-                    text.append('Схема: '+name)
+                    alt=f"{s['title']} — схема {n}"
+                    text.append(alt+' ('+name+')')
                     if target=='pdf':
-                        html.append('<figure><img src="data:image/png;base64,'+
-                                    base64.b64encode(png).decode()+'"><figcaption>'+name+'</figcaption></figure>')
+                        html.append('<figure><img alt="'+escape(alt)+'" src="data:image/png;base64,'+
+                                    base64.b64encode(png).decode()+'"><figcaption>'+escape(alt)+' · '+name+'</figcaption></figure>')
                 else:
                     text.append(line)
                     if kind=='code':
@@ -408,12 +410,12 @@ def verify(folder):
 
 
 def plan(data,target):
-    out=dict(ok=True,target=target,transport='offline',sections=len(data['sections']))
+    out=dict(ok=True,digest=sha(encode(data)),target=target,transport='offline',sections=len(data['sections']))
     if target=='telegram':
         if 'pdf' in data:
             out['messages']=[dict(text='Онтология проекта. Разделов: '+str(len(data['sections'])),
                                   file=data['pdf']['name'])]
-            out['digest']=sha(encode(dict(bundle=data,preview=out)))
+            out['preview_digest']=sha(encode(out))
             return out
         messages=[]
         for s in data['sections']:
@@ -434,7 +436,7 @@ def plan(data,target):
     else:
         out['tasks']=[dict(id=s['id'],title=s['title'],text=s['text'],files=s['files'],
                            links=s['links']) for s in data['sections']]
-    out['digest']=sha(encode(dict(bundle=data,preview=out)))
+    out['preview_digest']=sha(encode(out))
     return out
 
 
@@ -446,19 +448,22 @@ def main():
     for name in ('source','out','mermaid-js','bundle'):
         parser.add_argument('--'+name,type=Path)
     parser.add_argument('--section')
+    parser.add_argument('--expect',help='expected SHA-256 of manifest.json')
     args=parser.parse_args()
     def timeout(*_):
         raise Invalid('renderer timed out')
     signal.signal(signal.SIGALRM,timeout)
     try:
         if args.command=='build':
-            require(args.source and args.out and not args.bundle,'need --source and --out')
+            require(args.source and args.out and not args.bundle and not args.expect,'need --source and --out')
             result=build(args)
         else:
             require(args.bundle and not (args.source or args.out or args.section or args.mermaid_js),
                     'use --bundle')
             data=verify(args.bundle)
-            result=plan(data,args.target) if args.command=='plan' else dict(ok=True,sections=len(data['sections']))
+            digest=sha(encode(data))
+            require(args.expect is None or args.expect==digest,'unexpected manifest digest')
+            result=plan(data,args.target) if args.command=='plan' else dict(ok=True,digest=digest,sections=len(data['sections']))
         print(encode(result).decode())
         return 0
     except Invalid as err:
