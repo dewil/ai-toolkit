@@ -191,4 +191,3 @@ class Asana:
               f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
               f'Content-Type: {mime}\r\n\r\n').encode()+data+f'\r\n--{boundary}--\r\n'.encode()
         return self.request('/attachments',body,'multipart/form-data; boundary='+boundary)['gid']
-
