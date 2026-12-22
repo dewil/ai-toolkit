@@ -2,7 +2,7 @@
 
 Install in tests/ to use ../scripts/ontology-export.py. While staged in /tmp:
 ONTOLOGY_EXPORT_SCRIPT=/absolute/path/scripts/ontology-export.py python3 /tmp/test_ontology_export.py
-No implementation modules are imported. Python networking is disabled in children;
+The blank-page probe reads renderer arguments. Python networking is disabled in CLI children;
 this guard does not prove that native renderer subprocesses cannot use a network.
 """
 
@@ -130,10 +130,38 @@ class OntologyExportContract(unittest.TestCase):
 
     def test_explicit_target_builds_have_hash_verified_artifacts(self):
         self.document()
-        for target in ("asana", "telegram", "pdf"):
+        for target in ("asana", "telegram"):
             with self.subTest(target=target):
                 self.out = self.root / ("bundle-" + target)
                 self.manifest_files(self.build(target))
+
+    def test_pdf_build_or_fail_closed_on_restricted_host(self):
+        # Probe a blank page separately from the input. A PDF failure on a
+        # capable host must never turn into a skip.
+        import runpy
+        from unittest.mock import patch
+        browser = runpy.run_path(str(SCRIPT))["Browser"]
+        with patch.object(subprocess, "Popen") as start:
+            browser()
+        args = start.call_args.args[0]
+        chrome = args.index("/opt/google/chrome/chrome")
+        probe = args[:args.index("/bin/sh")] + args[chrome:-1] + ["--dump-dom", "about:blank"]
+        self.document()
+        try:
+            result = subprocess.run(probe, capture_output=True, timeout=30, env=self.env)
+        except FileNotFoundError:
+            reason = "bwrap unavailable"
+        else:
+            if result.returncode == 0:
+                self.assertIn(b"<html", result.stdout)
+                self.manifest_files(self.build("pdf"))
+                return
+            reason = result.stderr.decode(errors="replace")[-1400:]
+            self.assertRegex(reason, r"(?i)no usable sandbox|operation not permitted|permission denied|no such file or directory|failed to move to new namespace|creating new namespace failed")
+        self.assertNotIn("ONTOLOGY_MERMAID_JS", os.environ, reason)
+        self.cli("build", "--source", self.source, "--out", self.out, "--target", "pdf", ok=False)
+        self.assertFalse(self.out.exists())
+        print("PDF native renderer unavailable, verified safe refusal:", reason, file=sys.stderr)
 
     def test_default_target_matches_explicit_asana_semantics(self):
         self.document()
