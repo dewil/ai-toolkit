@@ -10,7 +10,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -251,6 +250,13 @@ class OntologyExportContract(unittest.TestCase):
                 self.plan(ok=False)
                 path.write_bytes(original)
         self.plan()
+
+    def test_manifest_raw_bytes_change_blocks_plan(self):
+        self.document()
+        self.build("telegram")
+        path = self.out / "manifest.json"
+        path.write_bytes(path.read_bytes() + b"\n ")
+        self.plan(ok=False)
 
     def test_manifest_hash_change_blocks_plan(self):
         self.document()
