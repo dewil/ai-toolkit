@@ -256,11 +256,11 @@ table{width:100%;border-collapse:collapse;table-layout:fixed;margin:1em 0;font-s
 tr{break-inside:avoid}td,th{padding:7px;border:1px solid #aac1ca;overflow-wrap:anywhere;vertical-align:top}
 th{background:#154c60;color:white;text-align:left}tr:nth-child(even){background:#eff6f7}
 code{font:14px monospace;background:#eff3f6}h2{border-left:4px solid #228986;padding-left:9px}
-article{break-before:page}h1,h2,h3{break-after:avoid;color:#135268}
+article+article{break-before:page}h1,h2,h3{break-after:avoid;color:#135268}
 p{margin:0 0 .45em;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere}
 figure{break-inside:avoid;margin:10px auto;text-align:center}
-img{max-width:100%;max-height:345mm}figcaption{font-size:12px}
-a{color:#145473}nav{break-after:page}</style>"""
+img{max-width:100%;max-height:345mm}figcaption{font-size:12px;margin-top:8px;color:#425969}
+a{color:#145473}nav{margin-bottom:1.5em;border-bottom:1px solid #aac1ca}</style>"""
 
 
 def inline(line):
@@ -312,10 +312,14 @@ def render(bundle,sections,target,lib):
     with Browser() if need or target=='pdf' else nullcontext() as browser:
         if browser:
             browser.start(lib if need else None)
-        html=[CSS,'<nav><h1>Онтология</h1>']
-        for s in sections:
-            html.append('<p><a href="#s'+sha(s['id'].encode())+'">'+escape(s['title'])+'</a></p>')
-        html.append('</nav>')
+        html=[CSS]
+        if len(sections)==1 and sum(kind=='mermaid' for kind,_ in sections[0]['chunks'])<=1:
+            html.append('<style>@page{size:A4;margin:16mm}img{max-height:210mm}</style>')
+        if len(sections)>1:
+            html.append('<nav><h1>Онтология</h1>')
+            for s in sections:
+                html.append('<p><a href="#s'+sha(s['id'].encode())+'">'+escape(s['title'])+'</a></p>')
+            html.append('</nav>')
         counter=0
         for s in sections:
             prefix=sha(s['id'].encode())
@@ -434,8 +438,11 @@ def plan(data,target):
         require('pdf' in data,'build with --target pdf')
         out['pdf']=data['pdf']
     else:
-        out['tasks']=[dict(id=s['id'],title=s['title'],text=s['text'],files=s['files'],
-                           links=s['links']) for s in data['sections']]
+        out['tasks'] = [
+            dict(id=s['id'], title=s['title'], text=s['text'], links=s['links'],
+                 files=[f for f in s['files'] if f['name'].endswith('.png')])
+            for s in data['sections']
+        ]
     out['preview_digest']=sha(encode(out))
     return out
 
