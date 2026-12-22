@@ -184,6 +184,7 @@ management:
   - scripts/asana-comments.py           # постраничное чтение stories задачи Asana через REST (для скилла asana-comments)
   - skills/asana-project/SKILL.md       # пакетная работа с доской Asana из JSON-плана (разворачивание, досыпка, перенос, закрытие периода, часы), dry-run по умолчанию
   - scripts/asana-project.py            # создание проекта/секций/задач Asana из JSON, досыпка и синк сроков, перенос в секцию, пакетное закрытие, сводка часов
+  - scripts/asana_file.py              # одно проверяемое вложение к существующей задаче
   - skills/asana-blockers/SKILL.md      # зависимости Asana: штатные связи или совместимый текстовый режим, согласованный план
   - scripts/asana-blockers.py           # text/native зависимости, внешний journal и digest-bound план; dry-run по умолчанию
   - scripts/telegram-snapshot.py        # инкрементальный pull новых сообщений Telegram

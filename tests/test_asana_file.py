@@ -281,5 +281,33 @@ class AttachmentContractTests(unittest.TestCase):
         self.assert_rejected_without_upload(None)
 
 
+class DownloadTests(unittest.TestCase):
+    def test_signed_download_host_and_no_token(self):
+        import io
+        import ssl
+        from unittest.mock import Mock
+        from asana_file import Asana
+        for host, allowed in [('asanausercontent.com', True),
+                              ('cdn.asanausercontent.com', True),
+                              ('asanausercontent.com.invalid', False),
+                              ('invalid@asanausercontent.com', False)]:
+            with self.subTest(host=host):
+                api = Asana("synthetic", ssl.create_default_context())
+                item = dict(gid="123", name="check.pdf")
+                api.request = Mock(side_effect=[
+                    [item], dict(item, parent={"gid": "456"}, host="asana",
+                                 download_url="https://" + host + "/sample")])
+                api.opener = Mock()
+                api.opener.open.return_value = io.BytesIO(PDF)
+                if allowed:
+                    self.assertEqual(api.files("456")[0]["sha256"], sha256(PDF))
+                    req = api.opener.open.call_args.args[0]
+                    self.assertFalse(req.has_header("Authorization"))
+                else:
+                    with self.assertRaises(ValueError):
+                        api.files("456")
+                    api.opener.open.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

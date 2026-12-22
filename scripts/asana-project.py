@@ -1024,6 +1024,23 @@ def cmd_tasks(args) -> int:
     return 0
 
 
+def cmd_attachment(args) -> int:
+    if args.send != bool(args.approve):
+        sys.exit("Для записи укажи вместе --send и --approve DIGEST")
+    spec = importlib.util.spec_from_file_location("asana_file", Path(__file__).with_name("asana_file.py"))
+    adapter = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(adapter)
+        api = adapter.Asana(load_token(args.auth), SSL_CTX)
+        state = Path.home() / ".local/state/ai-toolkit/asana-files"
+        result = adapter.run(api, args.workspace, args.project, args.task,
+                             args.file, state, args.approve)
+    except Exception:
+        sys.exit("Не удалось проверить вложение. Если был запрос на запись, сверь прежнюю операцию без --send. Не повторяй загрузку.")
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
 def main() -> int:
     # --auth живет в подкомандах (parents), НЕ в главном парсере: до Python 3.13
     # дефолт подкоманды затирает уже разобранное значение главного, и
@@ -1033,6 +1050,14 @@ def main() -> int:
     common.add_argument("--auth", help="файл с токеном {\"token\": \"...\"}; иначе ASANA_TOKEN или ~/.config/asana/auth.json")
     parser = argparse.ArgumentParser(description="Разворачивание и наполнение доски Asana из JSON-плана.")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    attach = sub.add_parser("attachment", parents=[common], allow_abbrev=False,
+                            help="проверить одно вложение PDF или PNG в существующей задаче")
+    for option in ("workspace", "project", "task", "file"):
+        attach.add_argument("--" + option, required=True)
+    attach.add_argument("--approve", help="digest согласованного предпросмотра")
+    attach.add_argument("--send", action="store_true")
+    attach.set_defaults(func=cmd_attachment)
 
     p_ws = sub.add_parser("workspaces", help="показать аккаунт и его воркспейсы", parents=[common])
     p_ws.set_defaults(func=cmd_workspaces)
