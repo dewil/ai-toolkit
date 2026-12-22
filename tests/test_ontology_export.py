@@ -294,6 +294,45 @@ class OntologyExportContract(unittest.TestCase):
         self.plan(ok=False)
 
 
+    def test_asana_no_service_files(self):
+        self.document()
+        self.build()
+        task, = json.loads(self.cli("plan", "--bundle", self.out, "--target", "asana").stdout)["tasks"]
+        self.assertEqual(task["files"], [])
+        self.assertIn("Synthetic body", task["text"])
+
+    def test_pages_and_scoped_images(self):
+        import runpy
+        from unittest.mock import patch
+        export = runpy.run_path(str(SCRIPT))
+        doc = self.document(body="# Short\n\nFirst body\n\n```mermaid\nflowchart TD\nA-->B\n```\n")
+        for count in (1, 2):
+            if count == 2:
+                self.document("next.md", "# Second\n\nAnother body\n")
+            folder = self.root / str(count)
+            folder.mkdir()
+            rows = export["sources"](self.source)
+            with patch.object(export["Browser"], "__init__", return_value=None), \
+                    patch.object(export["Browser"], "__exit__", return_value=None), \
+                    patch.object(export["Browser"], "start"), \
+                    patch.object(export["Browser"], "image", return_value=b"fixture"), \
+                    patch.object(export["Browser"], "pdf", return_value=b"pdf") as pdf:
+                artifact = export["render"](folder, rows, "pdf", doc)
+            body = pdf.call_args.args[0]
+            self.assertEqual("<nav>" in body, count > 1)
+            self.assertNotIn("nav{break-after:page}", body)
+            self.assertNotIn("}article{break-before:page}", body.replace("\n", ""))
+            if count > 1:
+                for anchor in __import__("re").findall(r'href="#([^"]+)"', body):
+                    self.assertIn('id="' + anchor + '"', body)
+                self.assertEqual(body.count('href="#'), 2)
+            data = dict(sections=rows, pdf=artifact)
+            tasks = export["plan"](data, "asana")["tasks"]
+            self.assertEqual(tasks[0]["files"], [rows[0]["files"][0]])
+            if count > 1:
+                self.assertEqual(tasks[1]["files"], [])
+            self.assertEqual(export["plan"](data, "telegram")["messages"][0]["file"], "ontology.pdf")
+
     def test_check_pinned_digest_and_plan(self):
         self.document(body="# Example\n\n| A | B |\n|---|---|\n| value | example |\n")
         bundle = self.build()
