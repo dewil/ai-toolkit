@@ -55,7 +55,7 @@ asana-project; Asana MCP снят 17.08.2026 и не используется).
   }
 
 Формат плана для tasks - то же, но вместо workspace/name/notes один ключ
-"project" с gid существующего проекта (последнее число в URL доски).
+"project" с gid существующего проекта (число после project/ в URL доски).
 """
 
 from __future__ import annotations

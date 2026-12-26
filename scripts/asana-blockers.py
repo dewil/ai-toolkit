@@ -32,7 +32,7 @@ HTTP402 не запускает текстовую запись: нужен но
 не должна быть правкой скрипта. Формат .asana-blockers.json:
   {
     "<ключ доски>": {
-      "project": "<gid доски: последнее число в ее URL>",
+      "project": "<gid доски: число после project/ в ее URL>",
       "chains": {
         "<задача, которая ждет>": ["<без чего ее не сделать>", "<и еще одна>"]
       }
@@ -332,7 +332,7 @@ def load_config(path: str) -> dict:
         # (а на нескольких досках - уже после записи в предыдущие).
         if not isinstance(project, str) or not re.fullmatch(r"[0-9]+", project.strip()):
             problems.append(f"{where}: project - gid доски числом строкой "
-                            f"(последнее число в ее URL), а не {project!r}")
+                            f"(число после project/ в ее URL), а не {project!r}")
         chains = cfg.get("chains")
         if not isinstance(chains, dict):
             problems.append(f"{where}: нет поля chains (объект 'задача' -> [зависимости])")
