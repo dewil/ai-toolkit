@@ -60,10 +60,9 @@ python3 "$TOOLKIT_ROOT/scripts/session-cost.py" --snapshot --provider codex --fi
 
 ## Codex CLI event receipt
 
-До делегирования выбери источник receipt и зафиксируй его в handoff. Если уже разрешенный запуск того же provider через CLI дает JSON usage и сохраняет те же проверенные права и возможности, предпочти этот путь native orchestration без usage. Используй `codex exec --json`, если его stdout сохраняется целиком в приватный файл вне публичного репозитория и sync-папок. Команда читает только указанный файл, не запускает модель и не ищет историю сессий. Передавай `--model`, `--vendor` и `--access` только при подтверждении фактического запуска; иначе оставь `unknown`. Не меняй provider, права или изоляцию автоматически ради учета. Receipt содержит usage и метаданные, но не содержимое событий.
+До делегирования выбери источник receipt и зафиксируй его в handoff. Если уже разрешенный запуск того же provider через CLI дает JSON usage и сохраняет те же проверенные права и возможности, предпочти этот путь native orchestration без usage. Запуски [адаптера Codex](../review/codex.md) идут без `--json` (ответ извлекается по маркерам), расход бери из snapshot. В остальных используй `--json`, если stdout сохраняется целиком в приватный файл вне публичного репозитория и sync-папок. Команда читает только указанный файл, не запускает модель и не ищет историю сессий. Передавай `--model`, `--vendor` и `--access` только при подтверждении фактического запуска; иначе оставь `unknown`. Не меняй provider, права или изоляцию автоматически ради учета. Receipt содержит usage и метаданные, но не содержимое событий.
 
 ```bash
-codex exec --json "<prompt>" > /private/path/TASK-123.reviewer.run-7.jsonl
 python3 "$TOOLKIT_ROOT/scripts/session-cost.py" --codex-events \
   --file /private/path/TASK-123.reviewer.run-7.jsonl \
   --run-id run-7 --role reviewer \
