@@ -41,8 +41,8 @@ A ждет B: A нельзя закончить до B. Это зависимо�
 `chains` читается как «A ждет B и C». Пустой `chains: {}` в native позволяет спланировать снятие ранее управляемых связей. Ручные связи не присваиваются инструменту. Имена сверяются после нормализации пробелов/Unicode; дубли и self-edge отвергаются.
 
 ```bash
-python3 scripts/asana-blockers.py --board board
-python3 scripts/asana-blockers.py --board board --send
+python3 scripts/asana-blockers.py --board board --mode text
+python3 scripts/asana-blockers.py --board board --mode text --send
 
 # Родитель внешнего служебного каталога заранее выбран и проверен.
 python3 scripts/asana-blockers.py --board board --mode native   --state /service/task/asana-state.json --plan /service/task/asana-plan.json

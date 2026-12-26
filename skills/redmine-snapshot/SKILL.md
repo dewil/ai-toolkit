@@ -74,7 +74,7 @@ chmod 600 ~/.config/redmine-snapshot/auth.json
 В корне проекта создать `.redmine-snapshot.json`:
 ```json
 {
-  "tasks_root": "tasks",
+  "tasks_root": "~/.local/share/redmine-snapshot/<проект>",
   "project_id": 123,
   "users": {
     "2551": "Иванов Иван",
@@ -83,7 +83,7 @@ chmod 600 ~/.config/redmine-snapshot/auth.json
 }
 ```
 
-- `tasks_root` - папка под снапшот относительно корня проекта (дефолт `tasks/`). Файлы `_redmine-snapshot.json` и `_redmine-snapshot.prev.json` лягут туда.
+- `tasks_root` - папка под снапшот вне синка (жесткое правило 4). Без поля это `tasks/` внутри проекта. Файлы `_redmine-snapshot.json` и `_redmine-snapshot.prev.json` лягут туда.
 - `project_id` - числовой id проекта. Узнать: открыть проект в web-UI, GET `<redmine_url>/projects.json` (с заголовком `X-Redmine-API-Key`), найти проект по `identifier`, взять его `id`. Идентификатор-строку из URL тоже принимает Redmine, но числовой `id` надежнее.
 - `users` - карта `{user_id: "Отображаемое имя"}`. Ключи - **строки** (JSON), значения - как удобно читать в дельтах. `user_id` исполнителя: открыть его профиль в Redmine, id виден в URL (`/users/2551`); либо GET `<redmine_url>/users.json` (нужны права видеть пользователей). Имя в значении - произвольная подпись, в API не уходит, только для вывода.
 

@@ -122,7 +122,7 @@ def select_stories(
 
 def main() -> int:
     p = argparse.ArgumentParser(description="Комментарии задачи Asana (с постраничностью)")
-    p.add_argument("task_gid", help="gid задачи (последнее число в URL задачи)")
+    p.add_argument("task_gid", help="gid задачи (число после task/ в URL)")
     p.add_argument("--auth", metavar="ФАЙЛ", help="файл с PAT аккаунта (приоритет над ASANA_TOKEN)")
     p.add_argument("--last", type=int, default=10, help="сколько последних показать (по умолчанию 10)")
     p.add_argument("--all", action="store_true", help="показать все, игнорируя --last")

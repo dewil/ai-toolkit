@@ -53,7 +53,7 @@ python3 scripts/asana-project.py complete --plan закрытие.json --send # 
 
 В проекте с разведенными аккаунтами `--auth <файл>` добавляется к каждой из этих команд, включая dry-run (пункт 2 гейта).
 
-Формат плана для `create` - `workspace` (gid из `workspaces`), `name`, `notes`, `sections`; для `tasks` вместо них один ключ `project` (gid доски - последнее число в ее URL):
+Формат плана для `create` - `workspace` (gid из `workspaces`), `name`, `notes`, `sections`; для `tasks` вместо них один ключ `project` (gid доски - число после `project/` в ее URL, в старом формате - после `/0/`):
 
 ```json
 {

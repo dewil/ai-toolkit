@@ -36,7 +36,7 @@ python3 scripts/asana-comments.py <task_gid> --all --system   # вся исто�
 python3 scripts/asana-comments.py <task_gid> --since 2026-07-20
 ```
 
-`task_gid` - последнее число в URL задачи.
+`task_gid` - число после `task/` в URL (в старом `/0/<доска>/<задача>` - второе после `/0/`). Последним бывает номер комментария.
 
 Флаги:
 
