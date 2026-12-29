@@ -18,12 +18,14 @@ import stat
 from statistics import median
 import sys
 import tempfile
+from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
 
 MSK = ZoneInfo('Europe/Moscow')
 DAY = timedelta(days=1)
 STAMP = r'([0-9]{2})\.([0-9]{2}) ([0-9]{2}):([0-9]{2})'
+ONTOLOGY_PREFIX = 'Онтология:'
 HOLDER_COLUMNS = ['Держатель', 'Обычно, дн', 'Затяжно, дн',
                   'Замеров, шт', 'Открыто, шт']
 
@@ -279,7 +281,28 @@ def lint_owner_questions(plan_sections, visible, blocker_rows, stats, report):
     report('ERROR', f'{title}: нужна одна строка владельца в блокировках со всеми открытыми номерами.')
 
 
-def lint(lines, stats, waits, now):
+def lint_ontology(line, plan_dir, report):
+    if line is None:
+        report('WARN', 'В шапке нет строки "Онтология:".')
+        return
+    value = line.removeprefix(ONTOLOGY_PREFIX).strip().removesuffix('.')
+    if value == 'еще нет':
+        return
+    for item in re.split(r'(?<=\)),\s*(?=\[)', value):
+        link = re.fullmatch(r'\[[^\]]+\]\((?:<([^<>]+)>|([^<>]+))\)', item)
+        path = unquote((link[1] or link[2]).partition('#')[0]) if link else ''
+        if not path or Path(path).is_absolute():
+            report('WARN', 'В строке "Онтология:" нужны относительные Markdown-ссылки через запятую или "еще нет".')
+            continue
+        try:
+            is_file = (plan_dir / path).is_file()
+        except (OSError, ValueError):
+            is_file = False
+        if not is_file:
+            report('WARN', f'Файл онтологии не найден: {path!r}.')
+
+
+def lint(lines, stats, waits, now, plan_dir):
     findings = []
 
     def report(level, message):
@@ -297,8 +320,11 @@ def lint(lines, stats, waits, now):
     elif now - stamp > DAY:
         report('WARN', 'Отметка "Обновлено" старше 24 часов.')
     title = next((i for i, line in header if line.startswith('# ')), -1)
-    if sum(bool(line.strip()) for i, line in header if i > title) > 5:
+    header_text = [line for i, line in header if i > title and line.strip()]
+    if sum(not line.startswith(ONTOLOGY_PREFIX) for line in header_text) > 5:
         report('WARN', 'В шапке больше 5 непустых строк.')
+    ontology = next((line for line in header_text if line.startswith(ONTOLOGY_PREFIX)), None)
+    lint_ontology(ontology, plan_dir, report)
 
     all_tables = list(tables(lines))
     for start, end, head in all_tables:
@@ -406,7 +432,7 @@ def main(argv=None):
             lines, count = prune(lines, now)
             if count:
                 messages.append(f'Очистка "Готово за сутки": удаляемых строк {count}.')
-        findings = lint(lines, stats, waits, now) if args.command in ('lint', 'all') else []
+        findings = lint(lines, stats, waits, now, args.plan.parent) if args.command in ('lint', 'all') else []
         content = ''.join(lines).encode('utf-8')
         if args.write and content != original:
             write_atomic(args.plan, content)

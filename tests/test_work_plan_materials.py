@@ -17,10 +17,13 @@ class WorkPlanMaterials(Base):
             self.assertIn('  - skills/work-plan/templates/' + asset, manifest)
             self.assertIn('](templates/' + asset + ')', skill)
             self.assertEqual((assets / asset).read_bytes(), (ROOT / 'templates' / asset).read_bytes())
-        self.put_plan((assets / 'work-plan.md').read_text())
+        template = (assets / 'work-plan.md').read_text()
+        self.assertRegex(template, r'(?m)^Обновлено: [^\n]+\nОнтология: еще нет$')
+        self.put_plan(template)
         self.put_data(json.loads((assets / 'work-plan-sroki.example.json').read_text()))
         result = self.run_cmd('all')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.findings(result), ([], []), result.stdout)
 
     def test_last_answer_removes_the_summary_but_keeps_other_waits(self):
         row = '| dwl | Вопросы Q3 | этап | 23.11 | 24.11 | ссылка | - |'
