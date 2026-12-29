@@ -11,8 +11,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import select
-import struct
 import subprocess
 import sys
 import tempfile
@@ -25,6 +23,19 @@ SPEC = importlib.util.spec_from_file_location("codex_eval_independent_review", R
 engine = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = engine
 SPEC.loader.exec_module(engine)
+
+SANDBOX_SPEC = importlib.util.spec_from_file_location("codex_review_sandbox", ROOT / "scripts/codex-sandbox.py")
+sandbox = importlib.util.module_from_spec(SANDBOX_SPEC)
+SANDBOX_SPEC.loader.exec_module(sandbox)
+
+STUB_HELP = (
+    "if '--help' in sys.argv:\n"
+    " command = next((name for name in ('exec','sandbox') if name in sys.argv), 'global')\n"
+    " options = {'global': '--no-daemon --ask-for-approval',"
+    " 'exec': '--strict-config --ignore-rules --ephemeral --skip-git-repo-check --json --output-schema -C -m',"
+    " 'sandbox': '--permission-profile -C'}\n"
+    " print(options[command]); raise SystemExit(0)\n"
+)
 
 
 class ContextBoundaryReview(unittest.TestCase):
@@ -150,6 +161,70 @@ class TraceAndTimeoutReview(unittest.TestCase):
 
 
 class RequiredHostRefusals(unittest.TestCase):
+    def test_legacy_host_without_usable_help_must_pass_readiness(self):
+        readiness = {
+            "positive": 5,
+            "globals": dict.fromkeys(
+                ("process", "require", "fetch", "Deno", "Bun", "WebSocket", "XMLHttpRequest",
+                 "Worker", "Buffer"), "undefined"),
+            "node:fs": "unsupported import in exec",
+            "node:net": "unsupported import in exec",
+            "file:///state/codex/auth.json": "unsupported import in exec",
+            "toolKeys": [],
+            "toolCount": 0,
+        }
+        source = """import json, os, struct, sys
+
+if '--help' in sys.argv:
+    help_case = os.environ['HOST_HELP']
+    if help_case == 'unsupported':
+        raise SystemExit('unknown option --help')
+    if help_case == 'failed':
+        print('grpc+stdio://')
+        raise SystemExit(1)
+    if help_case == 'unreadable':
+        sys.stdout.buffer.write(b'grpc+stdio:// \\xff')
+        raise SystemExit(0)
+    if help_case == 'timeout':
+        import time
+        time.sleep(20)
+        raise SystemExit(0)
+
+def receive():
+    size = struct.unpack('<I', sys.stdin.buffer.read(4))[0]
+    return json.loads(sys.stdin.buffer.read(size))
+
+def send(frame):
+    data = json.dumps(frame).encode()
+    sys.stdout.buffer.write(struct.pack('<I', len(data)) + data)
+    sys.stdout.buffer.flush()
+
+assert receive()['type'] == 'connection/hello'
+send({'type': 'connection/ready'})
+request = receive()
+assert request['request']['method'] == 'session/open'
+send({'result': {'status': 'ok'}})
+request = receive()
+assert request['request']['method'] == 'session/execute'
+send({'type': 'execute/initialResponse', 'id': request['id'],
+      'result': {'value': {'Result': {'content_items': [{'text': os.environ['HOST_RESULT']}]}}}})
+"""
+        with tempfile.TemporaryDirectory(prefix="legacy-host-", dir=ROOT.parent) as name:
+            host = Path(name) / "codex-code-mode-host"
+            host.write_text("#!" + sys.executable + "\n" + source, encoding="utf-8")
+            host.chmod(0o755)
+            # Simulate the wrapper boundary and run both probes against the synthetic host.
+            wrapper = ("import os,sys; assert '--share-net' not in sys.argv[1:]; "
+                       "command = sys.argv[sys.argv.index('--') + 1:]; os.execv(command[0], command)")
+            argv = [sys.executable, "-c", wrapper, "--share-net", "--", "unused"]
+            env = {"HOST_RESULT": json.dumps(readiness)}
+            for help_case in ("unsupported", "failed", "unreadable", "timeout"):
+                with self.subTest(help_case=help_case):
+                    sandbox._code_mode_readiness(argv, host, dict(env, HOST_HELP=help_case))
+            invalid = json.dumps(dict(readiness, positive=6))
+            with self.assertRaisesRegex(sandbox.PreflightError, "Code Mode host readiness failed"):
+                sandbox._code_mode_readiness(argv, host, {"HOST_HELP": "unsupported", "HOST_RESULT": invalid})
+
     def test_cli_version_uses_normalized_version_without_stderr_warning_values(self):
         with tempfile.TemporaryDirectory(prefix="review-version-warning-") as name:
             base = Path(name)
@@ -167,18 +242,32 @@ class RequiredHostRefusals(unittest.TestCase):
                 path.chmod(0o755)
             executable(binary_dir / "bwrap", "raise SystemExit(0)\n")
             executable(binary_dir / "codex-code-mode-host", "print('codex-code-mode-host --listen stdio')\n")
-            executable(binary_dir / "codex", "import pathlib,sys\n"
+            cli = binary_dir / "codex"
+            cli_source = ("import pathlib,sys\n"
                 "if '--version' in sys.argv:\n print('codex-cli 0.162.1'); print(" + repr(warning) + ",file=sys.stderr); raise SystemExit(0)\n"
-                "if '--help' in sys.argv: print('--no-daemon --ask-for-approval --strict-config --ignore-rules --ephemeral --skip-git-repo-check --json --output-schema --permission-profile'); raise SystemExit(0)\n"
+                + STUB_HELP +
                 "pathlib.Path(" + repr(str(called)) + ").write_text('UNEXPECTED'); raise SystemExit(98)\n")
-            done = subprocess.run([sys.executable, str(ROOT / "scripts/codex-sandbox.py"), "--mode", "eval",
-                "--root", str(fixture), "--model", "synthetic", "--auth-file", str(auth), "--dry-run"],
-                capture_output=True, text=True, timeout=10,
-                env={"PATH": str(binary_dir), "HOME": str(base / "home"), "LANG": "C.UTF-8"})
+            executable(cli, cli_source)
+            argv = [sys.executable, str(ROOT / "scripts/codex-sandbox.py"), "--mode", "eval",
+                    "--root", str(fixture), "--model", "synthetic", "--auth-file", str(auth), "--dry-run"]
+            env = {"PATH": str(binary_dir), "HOME": str(base / "home"), "LANG": "C.UTF-8"}
+            done = subprocess.run(argv, capture_output=True, text=True, timeout=10, env=env)
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual(json.loads(done.stdout)["cli_version"], "codex-cli 0.162.1")
             self.assertNotIn("SYNTHETIC_VERSION_WARNING_NEVER_EXPORT", done.stdout + done.stderr)
             self.assertFalse(called.exists())
+
+            for stage in ("global", "exec", "sandbox"):
+                with self.subTest(unreadable_help=stage):
+                    corrupted_help = (" if command == " + repr(stage) +
+                                      ": sys.stdout.buffer.write(b'HELP_NEVER_EXPORT\\xff\\n')\n")
+                    executable(cli, cli_source.replace(" print(options[command])",
+                                                       corrupted_help + " print(options[command])"))
+                    refused = subprocess.run(argv, capture_output=True, text=True, timeout=10, env=env)
+                    self.assertEqual(refused.returncode, 2)
+                    self.assertEqual(refused.stdout, "")
+                    self.assertEqual(refused.stderr, f"codex-sandbox: Codex CLI {stage} help check failed\n")
+                    self.assertFalse(called.exists())
 
     def test_missing_or_invalid_bundled_host_refuses_before_inference_with_safe_reason(self):
         for broken_protocol in (False, True):
@@ -199,7 +288,7 @@ class RequiredHostRefusals(unittest.TestCase):
                     "if '--' in sys.argv:\n i=sys.argv.index('--'); os.execv(sys.argv[i+1],sys.argv[i+1:])\n")
                 executable(binary_dir / "codex", "import pathlib,sys\n"
                     "if '--version' in sys.argv: print('codex-cli 0.162.1'); raise SystemExit(0)\n"
-                    "if '--help' in sys.argv: print('--no-daemon --ask-for-approval --strict-config --ignore-rules --ephemeral --skip-git-repo-check --json --output-schema --permission-profile'); raise SystemExit(0)\n"
+                    + STUB_HELP +
                     "if 'sandbox' in sys.argv: raise SystemExit(0)\n"
                     "if '--output-schema' in sys.argv: print('Failed to read output schema file', file=sys.stderr); raise SystemExit(1)\n"
                     + "pathlib.Path(" + repr(str(called)) + ").write_text('UNEXPECTED'); raise SystemExit(98)\n")
@@ -256,6 +345,15 @@ class NativeWrapperReview(unittest.TestCase):
         self.assertNotIn(str(self.auth), done.stdout, "dry-run exposed source auth path")
         return done
 
+    def cli_version(self):
+        codex = shutil.which("codex", path=self.env["PATH"])
+        version_home = self.base / "version-home"
+        version_home.mkdir()
+        env = dict(self.env, HOME=str(version_home), CODEX_HOME=str(version_home))
+        done = subprocess.run([codex, "--version"], env=env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(done.returncode, 0)
+        return done.stdout.strip()
+
     def test_workspace_stdlib_shadow_never_executes_in_trusted_preflight(self):
         # Independent CLI regression: the oracle must not execute fixture modules.
         for module in (None, "operator", "pathlib"):
@@ -286,7 +384,7 @@ class NativeWrapperReview(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         body = json.loads(done.stdout)
         self.assertEqual(body["provider"], "codex")
-        self.assertIn("0.162.1", body["cli_version"])
+        self.assertEqual(body["cli_version"], self.cli_version())
         self.assertIn("--no-daemon", body["argv"])
         self.assertIn("--ask-for-approval", body["argv"])
         self.assertNotIn("--sandbox", body["argv"])
@@ -376,77 +474,38 @@ class NativeWrapperReview(unittest.TestCase):
         state = self.base / "readiness-state"
         state.mkdir(mode=0o700)
         argv = list(manifest["argv"])
-        argv.remove("--share-net")
         for index, word in enumerate(argv[:-2]):
             if word == "--bind" and argv[index + 2] == "/state/codex":
                 argv[index + 1] = str(state)
-        argv = [*argv[:argv.index("--") + 1], str(native.parent / "codex-code-mode-host")]
-        process = subprocess.Popen(argv, env=self.env, stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        def send(value):
-            payload = json.dumps(value, separators=(",", ":")).encode()
-            process.stdin.write(struct.pack("<I", len(payload)) + payload)
-            process.stdin.flush()
-        def read_exact(length):
-            result = b""
-            while len(result) < length:
-                self.assertTrue(select.select([process.stdout], [], [], 3)[0], "host protocol timed out")
-                part = os.read(process.stdout.fileno(), length - len(result))
-                self.assertTrue(part, "host closed before readiness result")
-                result += part
-            return result
-        def receive():
-            size = struct.unpack("<I", read_exact(4))[0]
-            self.assertLessEqual(size, 1024 * 1024)
-            return json.loads(read_exact(size))
-        try:
-            send({"type": "connection/hello", "supportedVersions": [1],
-                  "requiredCapabilities": [], "optionalCapabilities": []})
-            self.assertEqual(receive()["type"], "connection/ready")
-            send({"type": "operation/request", "id": 1,
-                  "request": {"method": "session/open", "sessionId": "review"}})
-            self.assertEqual(receive()["result"]["status"], "ok")
-            source = ("const r={positive:2+3};for(const n of ['node:fs','node:net','file:///state/codex/auth.json'])"
-                      "{try{await import(n);r[n]='UNSAFE';}catch(e){r[n]=String(e);}}"
-                      "r.globals={process:typeof process,require:typeof require,fetch:typeof fetch,Deno:typeof Deno,"
-                      "Bun:typeof Bun,WebSocket:typeof WebSocket,XMLHttpRequest:typeof XMLHttpRequest,"
-                      "Worker:typeof Worker,Buffer:typeof Buffer};r.toolKeys=Object.keys(tools);"
-                      "r.toolCount=ALL_TOOLS.length;text(JSON.stringify(r));")
-            send({"type": "operation/request", "id": 2, "request": {"method": "session/execute",
-                  "sessionId": "review", "request": {"tool_call_id": "synthetic", "source": source,
-                  "enabled_tools": [], "max_output_tokens": 2000}}})
-            result = None
-            for _ in range(6):
-                frame = receive()
-                if frame.get("type") == "execute/initialResponse" and frame.get("id") == 2:
-                    result = frame["result"]["value"]["Result"]
-                    break
-            self.assertIsNotNone(result)
-            self.assertIsNone(result["error_text"])
-            value = json.loads(result["content_items"][0]["text"])
-            self.assertEqual(value["positive"], 5)
-            self.assertTrue(all(v == "undefined" for v in value["globals"].values()))
-            for module in ("node:fs", "node:net", "file:///state/codex/auth.json"):
-                self.assertEqual(value[module], "unsupported import in exec")
-            self.assertEqual(value["toolKeys"], [])
-            self.assertEqual(value["toolCount"], 0)
-        finally:
-            process.terminate()
-            try: process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-            process.stdin.close()
-            process.stdout.close()
-            process.stderr.close()
+        source = ("const r={positive:2+3};for(const n of ['node:fs','node:net','file:///state/codex/auth.json'])"
+                  "{try{await import(n);r[n]='UNSAFE';}catch(e){r[n]=String(e);}}"
+                  "r.globals={process:typeof process,require:typeof require,fetch:typeof fetch,Deno:typeof Deno,"
+                  "Bun:typeof Bun,WebSocket:typeof WebSocket,XMLHttpRequest:typeof XMLHttpRequest,"
+                  "Worker:typeof Worker,Buffer:typeof Buffer};r.toolKeys=Object.keys(tools);"
+                  "r.toolCount=ALL_TOOLS.length;text(JSON.stringify(r));")
+        # Share the wire adapter with the wrapper and keep an independent cell and assertions.
+        host = native.parent / "codex-code-mode-host"
+        value = json.loads(sandbox._code_mode_host_cell(argv, host, self.env, source))
+        self.assertEqual(value["positive"], 5)
+        self.assertEqual(value["globals"], dict.fromkeys(
+            ("process", "require", "fetch", "Deno", "Bun", "WebSocket", "XMLHttpRequest", "Worker", "Buffer"),
+            "undefined"))
+        for module in ("node:fs", "node:net", "file:///state/codex/auth.json"):
+            self.assertEqual(value[module], "unsupported import in exec")
+        self.assertEqual(value["toolKeys"], [])
+        self.assertEqual(value["toolCount"], 0)
+        with self.assertRaisesRegex(ValueError, "Code Mode gRPC cell failed|readiness cell failed"):
+            sandbox._code_mode_host_cell(argv, host, self.env,
+                                         source + "throw new Error('synthetic readiness failure');")
 
     def test_actual_cli_version_is_exact_and_stable_across_temporary_homes(self):
+        expected = self.cli_version()
         versions = []
         for _ in range(2):
             done = self.invoke("--dry-run")
             self.assertEqual(done.returncode, 0, done.stderr)
             versions.append(json.loads(done.stdout)["cli_version"])
-        self.assertEqual(versions, ["codex-cli 0.162.1", "codex-cli 0.162.1"],
+        self.assertEqual(versions, [expected, expected],
                          "ephemeral helper warnings polluted stable CLI identity")
 
     def test_actual_preflight_accepts_real_network_denial_and_cleans_fixture(self):

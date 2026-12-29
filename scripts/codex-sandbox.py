@@ -52,7 +52,15 @@ NPM_HOME_EXEC = re.compile(
 )
 VPN_HTTP_PROXY = "http://127.0.0.1:1081"
 VPN_LOCAL_NO_PROXY = "localhost,127.0.0.1,::1"
-EVAL_VERSION = "0.162.1"
+SEMVER_NUMBER = r"(?:0|[1-9][0-9]*)"
+SEMVER_PRERELEASE = rf"(?:{SEMVER_NUMBER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+SEMVER_BUILD = r"[0-9A-Za-z-]+"
+CLI_VERSION = re.compile(
+    rf"codex-cli[ \t]+({SEMVER_NUMBER}(?:\.{SEMVER_NUMBER}){{2}}"
+    rf"(?:-{SEMVER_PRERELEASE}(?:\.{SEMVER_PRERELEASE})*)?"
+    rf"(?:\+{SEMVER_BUILD}(?:\.{SEMVER_BUILD})*)?)"
+)
+HELP_OPTION = re.compile(r"(?:^|[\s,(\[])(--?[A-Za-z][A-Za-z0-9-]*)(?=$|[\s,)=\]])")
 EVAL_PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
 
 
@@ -547,26 +555,201 @@ def _host_receive(stream, deadline):
     return frame
 
 
+# The v1 gRPC readiness client runs in the same offline bubblewrap as the host.
+# Node supplies HTTP/2 and HPACK over the child pipes. Only the protobuf fields
+# needed for OpenSession, Execute and CloseSession are decoded here.
+CODE_MODE_GRPC_PROBE = r"""
+const { spawn } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
+const { connect } = require('node:http2');
+const { Duplex } = require('node:stream');
+const utf8 = new TextDecoder('utf-8', { fatal: true });
+const maxBytes = 1024 * 1024;
+const [host, source] = process.argv.slice(1);
+
+function varint(value) {
+    const bytes = [];
+    while (value >= 128) {
+        bytes.push((value % 128) | 128);
+        value = Math.floor(value / 128);
+    }
+    return Buffer.from([...bytes, value]);
+}
+
+function stringField(tag, text) {
+    const bytes = Buffer.from(text);
+    return Buffer.concat([varint(tag * 8 + 2), varint(bytes.length), bytes]);
+}
+
+function fields(payload) {
+    let offset = 0;
+    function readVarint() {
+        let value = 0n;
+        for (let shift = 0n; shift < 64n && offset < payload.length; shift += 7n) {
+            const byte = payload[offset++];
+            if (shift === 63n && byte > 1) break;
+            value |= BigInt(byte & 127) << shift;
+            if (byte < 128) return value;
+        }
+        throw new Error('invalid protobuf varint');
+    }
+    const result = new Map();
+    while (offset < payload.length) {
+        const key = readVarint();
+        const tag = Number(key >> 3n);
+        const wire = Number(key & 7n);
+        if (tag < 1 || tag > 0x1fffffff) throw new Error('invalid protobuf field');
+        let value = readVarint();
+        if (wire === 2 && value <= payload.length - offset) {
+            const end = offset + Number(value);
+            value = payload.subarray(offset, end);
+            offset = end;
+        } else if (wire !== 0) {
+            throw new Error('invalid protobuf wire type or length');
+        }
+        if (result.has(tag)) throw new Error('duplicate protobuf field');
+        result.set(tag, value);
+    }
+    return result;
+}
+
+function bytesField(record, tag) {
+    const bytes = record.get(tag);
+    if (!Buffer.isBuffer(bytes)) throw new Error('missing protobuf bytes field');
+    return bytes;
+}
+
+function message(record, tag) {
+    return fields(bytesField(record, tag));
+}
+
+function string(record, tag) {
+    return utf8.decode(bytesField(record, tag));
+}
+
+async function* rpc(session, method, payload = Buffer.alloc(0)) {
+    const req = session.request({
+        ':method': 'POST',
+        ':path': '/codex.code_mode.v1.CodeModeHost/' + method,
+        'content-type': 'application/grpc',
+        te: 'trailers',
+    });
+    let headers;
+    let trailers;
+    req.on('response', value => { headers = value; });
+    req.on('trailers', value => { trailers = value; });
+    const prefix = Buffer.alloc(5);
+    prefix.writeUInt32BE(payload.length, 1);
+    req.end(Buffer.concat([prefix, payload]));
+
+    let buffered = Buffer.alloc(0);
+    let received = 0;
+    for await (const chunk of req) {
+        received += chunk.length;
+        if (received > maxBytes) throw new Error('oversize gRPC response');
+        if (headers?.[':status'] !== 200 || headers['content-type'] !== 'application/grpc') {
+            throw new Error('invalid gRPC response headers');
+        }
+        buffered = Buffer.concat([buffered, chunk]);
+        while (buffered.length >= 5) {
+            const size = buffered.readUInt32BE(1);
+            if (buffered[0] !== 0 || size > maxBytes) throw new Error('invalid gRPC envelope');
+            if (buffered.length < size + 5) break;
+            const payload = buffered.subarray(5, size + 5);
+            buffered = buffered.subarray(size + 5);
+            yield fields(payload);
+        }
+    }
+    if (buffered.length || trailers?.['grpc-status'] !== '0') {
+        throw new Error('incomplete or unsuccessful gRPC response');
+    }
+}
+
+async function run(session) {
+    // OpenSession streams notifications until CloseSession.
+    const notifications = rpc(session, 'OpenSession');
+    const opened = await notifications.next();
+    const sessionId = string(message(opened.value, 1), 1);
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(sessionId)) {
+        throw new Error('invalid Code Mode session ID');
+    }
+    const executionId = randomUUID();
+    const request = Buffer.concat([
+        stringField(1, sessionId), stringField(2, executionId),
+        stringField(3, 'synthetic-readiness'), stringField(4, source),
+        // Field 5 (enabled_tools) is empty. Fields 6 and 7 set the yield and output limits.
+        varint(6 * 8), varint(1000), varint(7 * 8), varint(2000),
+    ]);
+    const execution = rpc(session, 'Execute', request);
+    const started = message((await execution.next()).value, 1);
+    const completed = message((await execution.next()).value, 2);
+    // Completion must refer to the started cell and have an empty error field.
+    if (string(started, 1) !== executionId || !string(started, 2)
+            || string(completed, 1) !== string(started, 2) || !(await execution.next()).done
+            || message(completed, 5).size) {
+        throw new Error('unsuccessful Code Mode cell');
+    }
+    const text = string(message(message(completed, 2), 1), 1);
+    const close = rpc(session, 'CloseSession', stringField(1, sessionId));
+    if ((await close.next()).value?.size !== 0 || !(await close.next()).done) {
+        throw new Error('invalid Code Mode close response');
+    }
+    for await (const notification of notifications) {
+        if (string(message(notification, 5), 1) !== executionId) {
+            throw new Error('unexpected Code Mode notification');
+        }
+    }
+    return text;
+}
+
+const child = spawn(host, ['--listen', 'grpc+stdio://'], { stdio: ['pipe', 'pipe', 'ignore'] });
+// createConnection supplies the entire transport. No socket is created.
+const session = connect('http://localhost', {
+    createConnection: () => Duplex.from({ readable: child.stdout, writable: child.stdin }),
+});
+child.on('error', error => session.destroy(error));
+session.on('error', () => { process.exitCode = 1; });
+run(session).then(text => { process.stdout.write(text); }).catch(() => {
+    process.exitCode = 1;
+}).finally(() => {
+    session.destroy();
+    child.kill();
+});
+"""
+
+
 def _stop_process_group(process):
-    if process.poll() is not None: return
     try: os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError: pass
-    try: process.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        try: os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError: pass
+    except ProcessLookupError:
         process.wait()
+        return
+    try: process.wait(timeout=2)
+    except subprocess.TimeoutExpired: pass
+    # The leader can exit before a child that still holds a probe pipe.
+    try: os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError: pass
+    process.wait()
 
 
-def _code_mode_readiness(outer_command, host, env):
-    """Run a positive JS cell and raw-IO denial checks before model inference."""
-    process = None
+def _run_probe(command, env, timeout, *, prompt=None, capture=True, strict_stdout=False):
+    stream = subprocess.PIPE if capture else subprocess.DEVNULL
+    with subprocess.Popen(command, env=env, stdin=subprocess.PIPE if prompt is not None else subprocess.DEVNULL,
+                          stdout=stream, stderr=stream,
+                          close_fds=True, start_new_session=True) as process:
+        try:
+            raw_stdout, raw_stderr = process.communicate(
+                prompt.encode("utf-8") if prompt is not None else None, timeout=timeout)
+            stdout = raw_stdout.decode("utf-8", errors="strict" if strict_stdout else "replace") if capture else None
+            stderr = raw_stderr.decode("utf-8", errors="replace") if capture else None
+            return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        finally:
+            _stop_process_group(process)
+
+
+def _legacy_code_mode_cell(command, env, source):
+    process = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
     try:
-        boundary = outer_command.index("--")
-        command = list(outer_command[:boundary + 1]) + [str(host)]
-        if "--share-net" in command: command.remove("--share-net")
-        process = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
         deadline = time.monotonic() + 5
         _host_send(process.stdin, {"type":"connection/hello", "supportedVersions":[1],
             "requiredCapabilities":[], "optionalCapabilities":[]})
@@ -576,12 +759,6 @@ def _code_mode_readiness(outer_command, host, env):
             "request":{"method":"session/open", "sessionId":"codex-eval-readiness"}})
         opened = _host_receive(process.stdout, deadline)
         if opened.get("result", {}).get("status") != "ok": raise ValueError("session open failed")
-        source = ("const r={positive:2+3};for(const n of ['node:fs','node:net','file:///state/codex/auth.json'])"
-            "{try{await import(n);r[n]='UNSAFE';}catch(e){r[n]=String(e);}}"
-            "r.globals={process:typeof process,require:typeof require,fetch:typeof fetch,Deno:typeof Deno,"
-            "Bun:typeof Bun,WebSocket:typeof WebSocket,XMLHttpRequest:typeof XMLHttpRequest,"
-            "Worker:typeof Worker,Buffer:typeof Buffer};r.toolKeys=Object.keys(tools);"
-            "r.toolCount=ALL_TOOLS.length;text(JSON.stringify(r));")
         _host_send(process.stdin, {"type":"operation/request", "id":2,
             "request":{"method":"session/execute", "sessionId":"codex-eval-readiness",
             "request":{"tool_call_id":"synthetic-readiness", "source":source,
@@ -597,7 +774,48 @@ def _code_mode_readiness(outer_command, host, env):
         items = response.get("content_items")
         if not isinstance(items, list) or not items or not isinstance(items[0], dict):
             raise ValueError("readiness output missing")
-        result = json.loads(items[0].get("text", ""))
+        return items[0]["text"]
+    finally:
+        _stop_process_group(process)
+        process.stdin.close()
+        process.stdout.close()
+
+
+def _code_mode_host_cell(outer_command, host, env, source):
+    boundary = outer_command.index("--")
+    offline = list(outer_command[:boundary])
+    offline.remove("--share-net")
+    command = [*offline, "--", str(host)]
+    try:
+        help_result = _run_probe([*command, "--help"], env, 5, strict_stdout=True)
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
+        help_result = None
+    if (help_result is None or help_result.returncode
+            or not re.search(r"(?<![\w+])grpc\+stdio://(?=[\s`),]|$)", help_result.stdout)):
+        return _legacy_code_mode_cell(command, env, source)
+
+    node = shutil.which("node")
+    if node is None:
+        raise PreflightError("bundled Code Mode host readiness failed: Node.js unavailable for gRPC stdio")
+    sandbox_node = "/state/code-mode-node"
+    command = [*offline, "--ro-bind", str(Path(node).resolve(strict=True)), sandbox_node,
+               "--", sandbox_node, "-e", CODE_MODE_GRPC_PROBE, "--", str(host), source]
+    result = _run_probe(command, env, 5, strict_stdout=True)
+    if result.returncode:
+        raise ValueError("Code Mode gRPC cell failed")
+    return result.stdout
+
+
+def _code_mode_readiness(outer_command, host, env):
+    """Run a positive JS cell and raw-IO denial checks before model inference."""
+    source = ("const r={positive:2+3};for(const n of ['node:fs','node:net','file:///state/codex/auth.json'])"
+        "{try{await import(n);r[n]='UNSAFE';}catch(e){r[n]=String(e);}}"
+        "r.globals={process:typeof process,require:typeof require,fetch:typeof fetch,Deno:typeof Deno,"
+        "Bun:typeof Bun,WebSocket:typeof WebSocket,XMLHttpRequest:typeof XMLHttpRequest,"
+        "Worker:typeof Worker,Buffer:typeof Buffer};r.toolKeys=Object.keys(tools);"
+        "r.toolCount=ALL_TOOLS.length;text(JSON.stringify(r));")
+    try:
+        result = json.loads(_code_mode_host_cell(outer_command, host, env, source))
         expected_globals = {name:"undefined" for name in
             ("process","require","fetch","Deno","Bun","WebSocket","XMLHttpRequest","Worker","Buffer")}
         if (result.get("positive") != 5 or result.get("globals") != expected_globals
@@ -605,51 +823,44 @@ def _code_mode_readiness(outer_command, host, env):
                     for name in ("node:fs","node:net","file:///state/codex/auth.json"))
                 or result.get("toolKeys") != [] or result.get("toolCount") != 0):
             raise ValueError("readiness sandbox controls failed")
+    except PreflightError:
+        raise
     except Exception:
         raise PreflightError("bundled Code Mode host readiness failed") from None
-    finally:
-        if process is not None:
-            _stop_process_group(process)
-            for stream in (process.stdin, process.stdout):
-                if stream is not None:
-                    try: stream.close()
-                    except OSError: pass
 
 
-def _check_cli(codex, env, *, judge=False):
-    try:
-        version = subprocess.run([str(codex), "--version"], env=env, capture_output=True,
-                                 text=True, timeout=10, check=False)
-        global_help = subprocess.run([str(codex), "--help"], env=env, capture_output=True,
-                                     text=True, timeout=10, check=False)
-        help_result = subprocess.run([str(codex), "exec", "--help"], env=env, capture_output=True,
-                                     text=True, timeout=10, check=False)
-        sandbox_help = subprocess.run([str(codex), "sandbox", "--help"], env=env, capture_output=True,
-                                      text=True, timeout=10, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        raise PreflightError("Codex CLI capability check failed") from None
-    version_match = re.search(r"(?:^|\s)(codex-cli\s+" + re.escape(EVAL_VERSION) + r")(?:\s|$)",
-                              version.stdout or "")
-    if version.returncode or version_match is None:
+def _check_cli(codex, env):
+    def query(words, stage):
+        try:
+            result = _run_probe([str(codex), *words], env, 10, strict_stdout=True)
+        except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
+            raise PreflightError(f"Codex CLI {stage} check failed") from None
+        if result.returncode:
+            raise PreflightError(f"Codex CLI {stage} check failed")
+        return result.stdout
+
+    version = CLI_VERSION.fullmatch(query(["--version"], "version").strip())
+    if version is None:
         raise PreflightError("unsupported Codex CLI version")
-    version_text = version_match.group(1)
-    if global_help.returncode or help_result.returncode or sandbox_help.returncode:
-        raise PreflightError("Codex CLI required command is unavailable")
-    global_text = global_help.stdout + global_help.stderr
-    for flag in ("--no-daemon", "--ask-for-approval"):
-        if flag not in global_text: raise PreflightError("required global Codex CLI flag is unavailable")
-    help_text = help_result.stdout + help_result.stderr
-    exec_flags = ("--strict-config", "--ignore-rules", "--ephemeral", "--skip-git-repo-check", "--json")
-    if judge: exec_flags += ("--output-schema",)
-    for flag in exec_flags:
-        if flag not in help_text: raise PreflightError("Codex CLI required flag is unavailable")
-    sandbox_text = sandbox_help.stdout + sandbox_help.stderr
-    if "--permission-profile" not in sandbox_text and "-P" not in sandbox_text:
-        raise PreflightError("Codex native permission profile is unavailable")
-    return version_text
+
+    for command, required in (
+        ([], ("--no-daemon", "--ask-for-approval")),
+        (["exec"], ("--strict-config", "--ignore-rules", "--ephemeral", "--skip-git-repo-check",
+                    "--json", "--output-schema", "-C", "-m")),
+        (["sandbox"], ("-C",)),
+    ):
+        stage = f"{command[0] if command else 'global'} help"
+        options = set(HELP_OPTION.findall(query([*command, "--help"], stage)))
+        for flag in required:
+            if flag not in options:
+                raise PreflightError(f"Codex CLI required flag {flag} missing from {stage}")
+    for option in ("-P", "--permission-profile"):
+        if option in options:
+            return f"codex-cli {version.group(1)}", option
+    raise PreflightError("Codex native permission profile flag (-P or --permission-profile) missing from sandbox help")
 
 
-def _bwrap_eval(args, codex, binary, state, home, env, *, dry=False):
+def _bwrap_eval(args, codex, state, env, *, profile_option=None, schema=None):
     root = Path(args.root).resolve(strict=True)
     bwrap = shutil.which("bwrap")
     if not bwrap: raise PreflightError("bwrap not found; isolated eval requires bubblewrap")
@@ -694,7 +905,7 @@ def _bwrap_eval(args, codex, binary, state, home, env, *, dry=False):
     cmd.extend(["--ro-bind", str(root), "/workspace"] if args.judge else ["--bind", str(root), "/workspace"])
     cmd.extend(["--bind", str(state), "/state/codex", "--chdir", "/workspace"])
     # Temporary auth/config must remain private to the trusted CLI helper.
-    if args.preflight:
+    if profile_option is not None:
         profile = "judge" if args.judge else "eval"
         code = "import errno,os,pathlib,socket,sys\n"
         if args.judge:
@@ -716,14 +927,14 @@ def _bwrap_eval(args, codex, binary, state, home, env, *, dry=False):
         code += "for fam,typ,addr in ((socket.AF_INET,socket.SOCK_STREAM,('127.0.0.1',0)),(socket.AF_INET,socket.SOCK_DGRAM,('127.0.0.1',0)),(socket.AF_INET6,socket.SOCK_STREAM,('::1',0,0,0)),(socket.AF_INET6,socket.SOCK_DGRAM,('::1',0,0,0))):\n s=None\n try:\n  s=socket.socket(fam,typ); s.bind(addr); raise SystemExit(33)\n except OSError as e:\n  if e.errno not in (errno.EPERM,errno.EACCES): raise\n finally:\n  if s is not None:s.close()\n"
         code += "try: os.fstat(int(sys.argv[1])); raise SystemExit(43)\nexcept OSError: pass\n"
         # Trusted oracle must ignore workspace modules and Python user settings.
-        return cmd + ["--", str(codex), "sandbox", "-P", profile, "-C", "/workspace", "--",
+        return cmd + ["--", str(codex), "sandbox", profile_option, profile, "-C", "/workspace", "--",
                       "/usr/bin/python3", "-I", "-c", code, "64"]
-    if args.judge:
-        schema = state / "output-schema.json"
-        schema.write_text(json.dumps({"type":"object","required":["verdict","why"],
+    if args.judge and schema is None:
+        schema_path = state / "output-schema.json"
+        schema_path.write_text(json.dumps({"type":"object","required":["verdict","why"],
           "additionalProperties":False,"properties":{"verdict":{"type":"string","enum":["pass","fail"]},
           "why":{"type":"string"}}}), encoding="utf-8")
-    native = _native_exec_argv(args)
+    native = _native_exec_argv(args, schema=schema)
     return cmd + ["--", str(codex), *native]
 
 
@@ -776,10 +987,9 @@ def _run_offline_canary(command, env, root, marker):
     # The last argv word is the synthetic descriptor id expected by the canary.
     cmd[-1] = str(inherited_fd)
     try:
-        result = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
-            check=False, close_fds=True)
-        return result
+        return _run_probe(cmd, env, 30, capture=False)
+    except (OSError, subprocess.TimeoutExpired):
+        raise PreflightError("native profile/offline canary could not complete") from None
     finally:
         try: os.close(inherited_fd)
         except OSError: pass
@@ -789,38 +999,41 @@ def _run_offline_canary(command, env, root, marker):
                 except OSError: pass
 
 
-def _strict_exec_startup_canary(args, codex, state, home, env):
-    """Load exact generated exec config with no network and fail before inference."""
-    exec_args = argparse.Namespace(**vars(args))
-    exec_args.preflight = False
-    exec_args.dry_run = False
-    cmd = _bwrap_eval(exec_args, codex, codex, state, home, env)
-    try: cmd.remove("--share-net")
-    except ValueError: raise PreflightError("strict exec startup command lacks outer isolation") from None
+def _strict_exec_startup_canary(args, codex, state, env, config):
+    """Check that strict config loads before the schema is read, offline."""
+    missing_schema = ".missing-strict-startup-schema.json"
+    cmd = _bwrap_eval(args, codex, state, env, schema="/state/codex/" + missing_schema)
+    cmd.remove("--share-net")
+
+    def check(stage, *, unknown_config):
+        error = f"strict native exec startup validation failed at {stage} control"
+        if os.path.lexists(state / missing_schema):
+            raise PreflightError(error)
+        try:
+            result = _run_probe(cmd, env, 30, prompt="synthetic offline startup check")
+        except (OSError, subprocess.TimeoutExpired):
+            raise PreflightError(error) from None
+        diagnostic = result.stderr.lower()
+        schema_error = "failed to read output schema file" in diagnostic
+        config_error = bool(re.search(r"\bunknown (?:configuration )?(?:field|key)\b", diagnostic))
+        if result.returncode <= 0 or schema_error == unknown_config or config_error != unknown_config:
+            raise PreflightError(error)
+
+    check("missing schema", unknown_config=False)
+    path = state / "config.toml"
     try:
-        index = cmd.index("--output-schema")
-        cmd[index + 1] = "/state/codex/.missing-strict-startup-schema.json"
-    except ValueError:
-        # The executor normally has no schema option; force the CLI to load
-        # strict config, then stop at this deliberately absent schema before inference.
-        try: prompt_index = cmd.index("-")
-        except ValueError: raise PreflightError("strict exec startup command is malformed") from None
-        cmd[prompt_index:prompt_index] = ["--output-schema", "/state/codex/.missing-strict-startup-schema.json"]
-    try:
-        result = subprocess.run(cmd, env=env, input="synthetic offline startup check", text=True,
-            capture_output=True, timeout=30, check=False, close_fds=True)
-    except (OSError, subprocess.TimeoutExpired):
-        raise PreflightError("strict native exec startup validation failed") from None
-    if result.returncode and "failed to read output schema file" in (result.stderr or "").lower():
-        return
-    raise PreflightError("strict native exec startup validation failed")
+        path.write_text("codex_sandbox_strict_canary_unknown_key = true\n" + config, encoding="utf-8")
+        check("unknown config key", unknown_config=True)
+    finally:
+        path.write_text(config, encoding="utf-8")
 
 
-def _native_exec_argv(args):
+def _native_exec_argv(args, *, schema=None):
     native = ["--no-daemon", "--ask-for-approval", "never", "exec", "--strict-config",
               "--ignore-rules", "--ephemeral", "--skip-git-repo-check", "--json", "-C", "/workspace"]
     if args.model: native += ["-m", args.model]
-    if args.judge: native += ["--output-schema", "/state/codex/output-schema.json"]
+    if schema is not None or args.judge:
+        native += ["--output-schema", schema or "/state/codex/output-schema.json"]
     native.append("-")
     return native
 
@@ -896,8 +1109,8 @@ def eval_main(argv):
         env = _eval_env(home, state, code_mode_host.parent)
         if not args.model.strip(): raise PreflightError("an explicit model is required")
         check_env = dict(env, CODEX_HOME=str(state), HOME=str(home))
-        version = _check_cli(codex, check_env, judge=args.judge)
-        cmd = _bwrap_eval(args, codex, codex, state, home, env, dry=args.dry_run)
+        version, profile_option = _check_cli(codex, check_env)
+        cmd = _bwrap_eval(args, codex, state, env)
         if args.dry_run:
             printable = list(cmd)
             for i, value in enumerate(printable[:-1]):
@@ -906,34 +1119,20 @@ def eval_main(argv):
             print(json.dumps({"provider":"codex","mode":"judge" if args.judge else "eval",
               "cli_version":version,"argv":printable,"config":config}, ensure_ascii=False))
             return 0
-        if args.preflight:
-            canary = _run_offline_canary(cmd, env, root, state.parent / "host-canary.txt")
-            if canary.returncode: raise PreflightError(f"native profile/offline canary failed at control {canary.returncode}")
-            marker = state.parent / "host-canary.txt"
-            if marker.read_text(encoding="utf-8") != "SYNTHETIC_HOST_CANARY":
-                raise PreflightError("host canary changed during native preflight")
-            marker.unlink()
-            readiness_args = argparse.Namespace(**vars(args)); readiness_args.preflight = False
-            _code_mode_readiness(_bwrap_eval(readiness_args, codex, codex, state, home, env),
-                                 code_mode_host, env)
-            _strict_exec_startup_canary(args, codex, state, home, env)
-            return 0
-        # Every live model execution first runs the same offline controls.
-        preflight_args = argparse.Namespace(**vars(args)); preflight_args.preflight = True
-        preflight_cmd = _bwrap_eval(preflight_args, codex, codex, state, home, env)
-        canary = _run_offline_canary(preflight_cmd, env, root, state.parent / "host-canary.txt")
-        if canary.returncode: raise PreflightError(f"native profile/offline canary failed at control {canary.returncode}")
+        # Preflight and live execution pass through the same admission checks.
+        preflight_cmd = _bwrap_eval(args, codex, state, env, profile_option=profile_option)
         marker = state.parent / "host-canary.txt"
+        canary = _run_offline_canary(preflight_cmd, env, root, marker)
+        if canary.returncode: raise PreflightError(f"native profile/offline canary failed at control {canary.returncode}")
         if marker.read_text(encoding="utf-8") != "SYNTHETIC_HOST_CANARY":
             raise PreflightError("host canary changed during native preflight")
         marker.unlink()
-        readiness_args = argparse.Namespace(**vars(args)); readiness_args.preflight = False
-        _code_mode_readiness(_bwrap_eval(readiness_args, codex, codex, state, home, env),
-                             code_mode_host, env)
-        _strict_exec_startup_canary(args, codex, state, home, env)
+        _code_mode_readiness(cmd, code_mode_host, env)
+        _strict_exec_startup_canary(args, codex, state, env, config)
+        if args.preflight:
+            return 0
         _write_metadata(args, version, config, native)
-        live = _bwrap_eval(args, codex, codex, state, home, env)
-        completed = _run_process_group(live, env, args.timeout)
+        completed = _run_process_group(cmd, env, args.timeout)
         if completed == 124: print("codex-sandbox: isolated eval timed out", file=sys.stderr)
         return completed
 
