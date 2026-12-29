@@ -356,14 +356,22 @@ class DocumentationTest(unittest.TestCase):
     def test_secrets_rule_documents_installation_and_limits(self):
         text = (ROOT / "rules/secrets-handling.md").read_text(encoding="utf-8")
         section = self.section(text, "Проверка до коммита")
-        for literal in ("scripts/gitleaks-hook.py install", "brew install gitleaks",
-                        "winget install gitleaks", "~/.local/bin", "gitleaks version", ".gitleaksignore"):
+        for literal in ("scripts/gitleaks-hook.py install", "scripts/gitleaks-hook.py status",
+                        "../skills/canon-sync/SKILL.md#установка-gitleaks",
+                        "--redact", ".gitleaksignore", "SKIP_GITLEAKS=1"):
             with self.subTest(literal=literal):
                 self.assertIn(literal, section)
-        self.assertRegex(section, r"(?is)(?:curl|wget).*github\.com/.*releases/")
         self.assertRegex(section.lower(), r"кажд\w*\s+(?:git[- ]?)?репозитор")
         self.assertRegex(section.lower(), r"комментар")
         self.assertRegex(section.lower(), r"истори[\s\S]{0,180}(?:не провер|не скан)|(?:не провер|не скан)[\s\S]{0,180}истори")
+
+        skill = (ROOT / "skills/canon-sync/SKILL.md").read_text(encoding="utf-8")
+        setup = self.section(skill, "Установка gitleaks")
+        for literal in ("ai-toolkit run gitleaks-hook.py --", "--repo", "brew install gitleaks",
+                        "winget install gitleaks", "~/.local/bin", "gitleaks version"):
+            with self.subTest(literal=literal):
+                self.assertIn(literal, setup)
+        self.assertRegex(setup, r"(?is)(?:curl|wget).*github\.com/.*releases/")
 
     def test_canon_checks_in_step_one_and_lists_missing_items_in_plan(self):
         text = (ROOT / "migrations/ai-sync.prompt.md").read_text(encoding="utf-8")
@@ -373,6 +381,7 @@ class DocumentationTest(unittest.TestCase):
         self.assertRegex(audit.lower(), r"git[- ]кор|кор[\w-]*\s+проект")
         self.assertRegex(audit.lower(), r"зонтик|зонтич|подключенн|подключённ")
         self.assertRegex(plan.lower(), r"gitleaks[^\n]*(?:нет|не хватает|отсутств|не установлен)|(?:нет|не хватает|отсутств|не установлен)[^\n]*gitleaks")
+        self.assertIn('`skills/canon-sync/SKILL.md` того же закрепленного снимка', plan)
 
     def test_canon_install_requires_ok_and_missing_binary_does_not_stop_sync(self):
         text = (ROOT / "migrations/ai-sync.prompt.md").read_text(encoding="utf-8")
