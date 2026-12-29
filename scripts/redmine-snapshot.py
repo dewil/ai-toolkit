@@ -183,7 +183,7 @@ def slim(issue: dict) -> dict:
 def resolve_root(raw: str) -> Path:
     """tasks_root -> абсолютный путь. Абсолютный в конфиге берется как есть:
     снимок задач - техническое зеркало, и его штатное место вне синкаемой
-    папки проекта (docs-maintenance.md, "Технические артефакты в синкаемой
+    папки проекта (task-files.md, "Технические артефакты в синкаемой
     папке"). Относительный по-прежнему считается от корня проекта."""
     p = Path(str(raw)).expanduser()
     root = p.resolve() if p.is_absolute() else (PROJECT_ROOT / p).resolve()
@@ -191,7 +191,7 @@ def resolve_root(raw: str) -> Path:
         sys.stderr.write(
             f"внимание: снимок задач пишется внутрь проекта ({root}) - если папка синкается,\n"
             "он уедет на все устройства; вынести можно абсолютным tasks_root "
-            '(docs-maintenance.md, "Технические артефакты в синкаемой папке").\n'
+            '(task-files.md, "Технические артефакты в синкаемой папке").\n'
         )
     return root
 

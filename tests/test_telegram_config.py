@@ -294,7 +294,7 @@ class PerChatDest(unittest.TestCase):
         """Политика сменилась 23.08.2026: абсолютный dest - штатный способ
         увести зеркало из синкаемой папки, а не промах пальца. Прежний тест
         требовал обратного и переписан вместе с правилом
-        (docs-maintenance.md, "Технические артефакты в синкаемой папке")."""
+        (task-files.md, "Технические артефакты в синкаемой папке")."""
         for name, mod in (("snapshot", SNAPSHOT), ("deltas", DELTAS)):
             with self.subTest(mod=name):
                 self.assertEqual(mod.resolve_dest("/tmp/зеркала/x"), Path("/tmp/зеркала/x"))
@@ -1110,7 +1110,7 @@ class RetryScopedToConnect(unittest.TestCase):
 
 
 class MirrorPathsTest(unittest.TestCase):
-    """Зеркала уводятся из синкаемой папки проекта (docs-maintenance.md).
+    """Зеркала уводятся из синкаемой папки проекта (task-files.md).
 
     Регресс на правку 23.08.2026: до нее resolve_dest запрещал абсолютные
     пути, а дефолт chats_root вел внутрь проекта - зеркало личной переписки

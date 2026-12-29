@@ -96,6 +96,8 @@
 @./rules/karpathy-guidelines.md
 @./rules/subagents-usage.md
 @./rules/docs-maintenance.md
+@./rules/task-files.md
+@./rules/cleanup.md
 @./rules/diagrams.md
 @./rules/typography-ru.md
 @./rules/compact-results.md
