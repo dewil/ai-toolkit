@@ -167,6 +167,21 @@ def _directory(path: Path, *, create=False):
         os.close(fd)
 
 
+def _acl_safe(path_or_fd, **kwargs):
+    # Extended ACLs grant permissions beyond the owner/mode contract.
+    # An unreadable ACL is not evidence of safety.
+    safe = True
+    for name in ("system.posix_acl_access", "system.posix_acl_default"):
+        try:
+            os.getxattr(path_or_fd, name, **kwargs)
+        except OSError as error:
+            if error.errno not in (errno.ENODATA, errno.ENOTSUP):
+                raise
+        else:
+            safe = False
+    return safe
+
+
 class Store:
     """Concrete Linux filesystem adapter. Locks are acquired before returning."""
 
@@ -195,17 +210,7 @@ class Store:
         kind = ("file" if stat.S_ISREG(st.st_mode) else
                 "dir" if stat.S_ISDIR(st.st_mode) else
                 "symlink" if stat.S_ISLNK(st.st_mode) else "other")
-        acl_safe = True
-        # Extended ACLs grant permissions beyond the owner/mode contract.
-        # Refuse them conservatively; an unreadable ACL is not evidence of safety.
-        for name in ("system.posix_acl_access", "system.posix_acl_default"):
-            try:
-                os.getxattr(path, name, follow_symlinks=False)
-            except OSError as error:
-                if error.errno not in (errno.ENODATA, errno.ENOTSUP):
-                    raise
-            else:
-                acl_safe = False
+        acl_safe = _acl_safe(path, follow_symlinks=False)
         return {"realpath": str(path.resolve()), "uid": st.st_uid,
                 "mode": stat.S_IMODE(st.st_mode), "acl_safe": acl_safe,
                 "kind": kind, "size": st.st_size, "dev": st.st_dev,
@@ -225,18 +230,25 @@ class Store:
     def read(self, path: Path) -> bytes:
         return self.read_bounded(path, max_bytes=None)
 
-    def read_bounded(self, path: Path, *, max_bytes: int | None) -> bytes:
-        """Optional bounded read for clients validating JSON or local files."""
+    def read_bounded(self, path: Path, *, max_bytes: int | None, private: bool = False,
+                     expected_identity: tuple[int, int] | None = None) -> bytes:
+        """Bound a read and optionally verify the opened file and its (dev, ino)."""
         path = Path(path)
         with _directory(path.parent) as parent:
             fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                          dir_fd=parent)
         with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            held = os.fstat(fd)
+            if expected_identity is not None and (held.st_dev, held.st_ino) != expected_identity:
+                raise OSError(errno.ESTALE, "File changed")
+            if not stat.S_ISREG(held.st_mode):
                 raise OSError(errno.EINVAL, "Unsafe file")
+            if private and (held.st_uid != os.getuid() or stat.S_IMODE(held.st_mode) != 0o600
+                            or not _acl_safe(fd)):
+                raise OSError(errno.EACCES, "Unsafe private file")
             if max_bytes is None:
                 return stream.read()
-            if os.fstat(stream.fileno()).st_size > max_bytes:
+            if held.st_size > max_bytes:
                 raise OSError(errno.EFBIG, "Read limit exceeded")
             data = stream.read(max_bytes + 1)
             if len(data) > max_bytes:

@@ -35,6 +35,11 @@ class _Error(Exception):
         self.code, self.exit_code = code, exit_code
 
 
+class _ReceiptChanged(_Error):
+    def __init__(self):
+        super().__init__("UNSAFE_PATH")
+
+
 def _reply(request, code, exit_code=2, *, state="rejected", result=None):
     request = request if isinstance(request, dict) else {}
     if not exit_code and state == "rejected":
@@ -128,25 +133,32 @@ def _infrastructure(store, root):
                         continue
 
 
-def _read_json(store, path, limit=JSON_LIMIT):
-    before = store.inspect(path)
+def _read_json(store, path, limit=JSON_LIMIT, *, private=False):
+    before = _private(store, path, "file") if private else store.inspect(path)
     if before["size"] > limit:
         raise _Error("LIMIT_EXCEEDED")
-    data = _read_bytes(store, path, limit)
+    identity = (before["dev"], before["ino"])
+    options = {"private": True, "expected_identity": identity} if private else {}
+    data = _read_bytes(store, path, limit, **options)
     after = store.inspect(path)
-    if (before["dev"], before["ino"]) != (after["dev"], after["ino"]):
+    if identity != (after["dev"], after["ino"]):
+        if private:
+            raise OSError(errno.ESTALE, "Receipt changed")
         raise _Error("UNSAFE_PATH")
-    if len(data) > limit:
-        raise _Error("LIMIT_EXCEEDED")
-    return json.loads(data)
+    try:
+        return json.loads(data)
+    except RecursionError as error:
+        if not private:
+            raise
+        raise ValueError("JSON nesting is too deep") from error
 
 
-def _read_bytes(store, path, limit):
+def _read_bytes(store, path, limit, **options):
     # Keep the original duck-typed Store port usable; concrete Store additionally
     # bounds allocation while reading, even if the source grows after inspect.
     bounded = getattr(store, "read_bounded", None)
     try:
-        data = bounded(path, max_bytes=limit) if bounded else store.read(path)
+        data = bounded(path, max_bytes=limit, **options) if bounded else store.read(path)
     except OSError as error:
         if error.errno == errno.EFBIG:
             raise _Error("LIMIT_EXCEEDED") from None
@@ -335,11 +347,20 @@ def _status(store, root, rid):
     path = root / "status" / f"{rid}.json"
     if _inspect(store, path) is None:
         return None
-    _private(store, path, "file")
-    value = _read_json(store, path)
-    if not isinstance(value, dict) or value.get("request_id") != rid:
-        raise _Error("INVALID_REQUEST")
-    return value
+    # One initial read and at most three rereads after an atomic replacement.
+    for _ in range(4):
+        try:
+            value = _read_json(store, path, private=True)
+        except FileNotFoundError:
+            raise _ReceiptChanged() from None
+        except OSError as error:
+            if error.errno != errno.ESTALE:
+                raise
+        else:
+            if not isinstance(value, dict) or value.get("request_id") != rid:
+                raise _Error("INVALID_REQUEST")
+            return value
+    raise _ReceiptChanged()
 
 
 def _published(store, root, rid, clock):
@@ -367,6 +388,31 @@ def _queued(request, st=None):
     return reply
 
 
+def _wait_timeout(request, st=None):
+    reply = dict(st) if st is not None else _reply(request, "WAIT_TIMEOUT", 4, state="queued")
+    reply.update(code="WAIT_TIMEOUT", exit_code=4,
+                 next_step="Запросите status с прежним request_id")
+    return reply
+
+
+def _acceptance_error(error):
+    # A local failure after possible acceptance cannot authorize another submit.
+    if isinstance(error, _Error) and error.code == "REQUEST_ID_CONFLICT":
+        return error
+    return _Error("WAIT_TIMEOUT", 4)
+
+
+def _submission_error(request, error, *, accepted=False):
+    if accepted:
+        error = _acceptance_error(error)
+    if isinstance(error, _Error):
+        if error.code == "WAIT_TIMEOUT":
+            return _wait_timeout(request)
+        return _reply(request, error.code, error.exit_code,
+                      state="unavailable" if error.code == "OWNER_UNAVAILABLE" else "rejected")
+    return _reply(request, "INVALID_CONFIG")
+
+
 def status(owner_root: Path, request_id: str, *, clock) -> dict:
     request = {"request_id": request_id}
     try:
@@ -381,54 +427,127 @@ def status(owner_root: Path, request_id: str, *, clock) -> dict:
             if found is None and package is not None:
                 return _queued(package)
         return found or _reply(request, "NOT_FOUND", state="absent")
+    except _ReceiptChanged:
+        return _wait_timeout(request)
     except _Error as error:
         return _reply(request, error.code, error.exit_code)
     except (OSError, ValueError, TypeError):
         return _reply(request, "INVALID_CONFIG")
 
 
-def _existing(store, root, request, digest):
-    rid = request["request_id"]
-    st = _status(store, root, rid)
-    if st is not None:
-        if st.get("request_hash") != digest:
-            raise _Error("REQUEST_ID_CONFLICT")
-        return True, st
-    path = root / "outbox" / rid / "request.json"
-    if _inspect(store, path) is not None:
-        if hashlib.sha256(_json(_read_json(store, path))).hexdigest() != digest:
-            raise _Error("REQUEST_ID_CONFLICT")
-        return True, None
-    return False, None
+def _read_package(store, path, rid, clock):
+    _private(store, path, "dir")
+    previous = _read_json(store, path / "request.json", private=True)
+    if not isinstance(previous, dict) or previous.get("request_id") != rid:
+        raise _Error("INVALID_REQUEST")
+    data, _ = _validate(previous, clock, check_time=False)
+    return previous, hashlib.sha256(data).hexdigest()
 
 
-def _wait(store, root, request, digest, clock, deadline):
-    while True:
-        st = _status(store, root, request["request_id"])
-        if st is not None:
-            if st.get("request_hash") != digest:
+def _check_receipt_hash(st, digest):
+    receipt_hash = st.get("request_hash")
+    if not isinstance(receipt_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", receipt_hash):
+        raise _Error("INVALID_REQUEST")
+    if receipt_hash != digest:
+        raise _Error("REQUEST_ID_CONFLICT")
+
+
+def _existing(store, root, rid, digest, clock, *, preflight=False):
+    path = root / "outbox" / rid
+    accepted = _inspect(store, path) is not None
+    try:
+        if preflight:
+            _infrastructure(store, root)
+        receipt_error = None
+        try:
+            st = _status(store, root, rid)
+        except _ReceiptChanged:
+            accepted = True
+            raise
+        except (OSError, ValueError, TypeError, _Error) as error:
+            receipt_error = error
+        else:
+            if st is not None:
+                return True, st
+        accepted = accepted or _inspect(store, path) is not None
+        if accepted:
+            _, previous_hash = _read_package(store, path, rid, clock)
+            if previous_hash != digest:
                 raise _Error("REQUEST_ID_CONFLICT")
-            if st.get("state") not in ("queued", "sending"):
+        if receipt_error is not None:
+            raise receipt_error
+        return accepted, None
+    except (OSError, ValueError, TypeError, KeyError, _Error) as error:
+        if accepted:
+            raise _acceptance_error(error) from None
+        raise
+
+
+def _valid_receipt(st):
+    state, code = st.get("state"), st.get("code")
+    return (isinstance(state, str) and isinstance(code, str)
+            and (state in TERMINAL_STATES
+                 or (state, code) in (("queued", "QUEUED"), ("sending", "SENDING")))
+            and type(st.get("exit_code")) is int
+            and isinstance(st.get("result", {}), dict))
+
+
+def _accepted(store, root, request, digest, clock, deadline, deferred, st=None):
+    rid = request["request_id"]
+    if st is None:
+        st = _status(store, root, rid)
+    while True:
+        if st is None:
+            if deferred:
+                # The package may have disappeared since publication or dedupe.
+                _, published_hash = _read_package(store, root / "outbox" / rid, rid, clock)
+                if published_hash != digest:
+                    raise _Error("REQUEST_ID_CONFLICT")
+                return _queued(request)
+        else:
+            _check_receipt_hash(st, digest)
+            if not _valid_receipt(st):
+                raise _Error("INVALID_REQUEST")
+            state = st["state"]
+            if state in TERMINAL_STATES:
                 return st
-            if st.get("state") == "queued" and st.get("pace_wait") is not None:
+            if state == "queued" and (deferred or st.get("pace_wait") is not None):
                 return _queued(request, st)
+        deferred = False
         remaining = deadline - clock.monotonic()
         if remaining <= 0:
-            reply = dict(st) if st is not None else _reply(request, "WAIT_TIMEOUT", 4, state="queued")
-            reply.update(code="WAIT_TIMEOUT", exit_code=4,
-                         next_step="Запросите status с прежним request_id")
-            return reply
+            return _wait_timeout(request, st)
         clock.sleep_sync(min(0.1, remaining))
+        st = _status(store, root, rid)
 
 
-def _accepted(store, root, request, digest, clock, deadline, deferred):
-    if deferred:
-        st = _status(store, root, request["request_id"])
-        if st is not None and st.get("request_hash") != digest:
+def _resume(store, root, request, digest, clock, deadline, st=None):
+    state = _heartbeat_state(store, root, clock)
+    deferred = state == "degraded" or (request["operation"] == "send" and state != "ready")
+    return _accepted(store, root, request, digest, clock, deadline, deferred, st)
+
+
+def _repeat_submission(store, root, request, clock, timeout, *, explicit_expiry):
+    """Use the published timestamps and resolve the id without submitting it again."""
+    rid = request["request_id"]
+    if not _uuid(rid):
+        return None
+    path = root / "outbox" / rid
+    if _inspect(store, path) is None:
+        return None
+    try:
+        deadline = clock.monotonic() + max(0, timeout)
+        _infrastructure(store, root)
+        previous, previous_hash = _read_package(store, path, rid, clock)
+        request = dict(request, created_at=previous["created_at"])
+        if not explicit_expiry:
+            request["expires_at"] = previous["expires_at"]
+        digest = hashlib.sha256(_json(request)).hexdigest()
+        if previous_hash != digest:
             raise _Error("REQUEST_ID_CONFLICT")
-        if st is None or st.get("state") == "queued":
-            return _queued(request, st)
-    return _wait(store, root, request, digest, clock, deadline)
+        return _resume(store, root, request, digest, clock, deadline)
+    except (OSError, ValueError, TypeError, KeyError, _Error) as error:
+        return _submission_error(request, error, accepted=True)
 
 
 def _quota_lock(store, root, clock, deadline):
@@ -609,7 +728,7 @@ def submit(owner_root: Path, request: dict, *, clock, timeout: float = 30,
            store: Store | None = None, installation_config: Path | None = None) -> dict:
     store = Store() if store is None else store
     package = writer = None
-    published = False
+    accepted = False
     try:
         if not _number(timeout):
             raise _Error("INVALID_REQUEST")
@@ -623,7 +742,6 @@ def submit(owner_root: Path, request: dict, *, clock, timeout: float = 30,
             store.inspect(root)
         except (FileNotFoundError, PermissionError):
             return _reply(request, "OWNER_UNAVAILABLE", 7, state="unavailable")
-        _infrastructure(store, root)
         # Dedupe precedes TTL and readiness: an accepted id keeps its outcome.
         if not isinstance(request, dict) or not _uuid(request.get("request_id")):
             raise _Error("INVALID_REQUEST")
@@ -631,11 +749,10 @@ def submit(owner_root: Path, request: dict, *, clock, timeout: float = 30,
             digest = hashlib.sha256(_json(request)).hexdigest()
         except (TypeError, ValueError, UnicodeError):
             raise _Error("INVALID_REQUEST") from None
-        exists, st = _existing(store, root, request, digest)
-        if exists:
-            state = _heartbeat_state(store, root, clock)
-            deferred = state == "degraded" or (request.get("operation") == "send" and state != "ready")
-            return _accepted(store, root, request, digest, clock, deadline, deferred)
+        rid = request["request_id"]
+        accepted, st = _existing(store, root, rid, digest, clock, preflight=True)
+        if accepted:
+            return _resume(store, root, request, digest, clock, deadline, st)
         data, files = _validate(request, clock)
         state, registry = _admit(store, root, request, clock, installation_config)
         sources = (_local_deny(request, registry, store) if registry is not None and files
@@ -643,8 +760,9 @@ def submit(owner_root: Path, request: dict, *, clock, timeout: float = 30,
         # Hold the shared quota lock throughout reservation/copy/publication.
         # This also serializes rollback with every other accepting process.
         with _quota_lock(store, root, clock, quota_deadline):
-            exists, st = _existing(store, root, request, digest)
-            if not exists:
+            existing, st = _existing(store, root, rid, digest, clock)
+            accepted = existing
+            if not existing:
                 _validate(request, clock)
                 state, registry = _admit(store, root, request, clock, installation_config)
                 if registry is not None and files:
@@ -672,30 +790,32 @@ def submit(owner_root: Path, request: dict, *, clock, timeout: float = 30,
                     state, registry = _admit(store, root, request, clock, installation_config)
                     if registry is not None and files:
                         _local_deny(request, registry, store)
-                    store.publish(package, outbox / request["request_id"])
-                    published = True
+                    destination = outbox / rid
+                    accepted = True
+                    try:
+                        store.publish(package, destination)
+                    except OSError:
+                        # Rename can succeed before fsync reports an error.
+                        # Only affirmative evidence permits rollback and refusal.
+                        if (_inspect(store, package) is not None
+                                and _inspect(store, destination) is None):
+                            accepted = False
+                        raise
                 except OSError as error:
-                    # A failure after rename must never remove the accepted id.
-                    published = _inspect(store, root / "outbox" / request["request_id"]) is not None
-                    if published:
-                        reply = _reply(request, "WAIT_TIMEOUT", 4, state="queued")
-                        reply["next_step"] = "Подтверждение записи неизвестно. Проверь прежний request_id."
-                        return reply
                     raise _Error("LIMIT_EXCEEDED" if error.errno == errno.EFBIG else
                                  "ATTACHMENT_DENIED" if files else "INVALID_REQUEST") from None
                 finally:
                     try:
-                        if not published and package is not None and _inspect(store, package) is not None:
+                        if not accepted and package is not None and _inspect(store, package) is not None:
                             store.remove(package)
                     finally:
                         if writer is not None:
                             writer.__exit__(None, None, None)
+        if existing:
+            return _resume(store, root, request, digest, clock, deadline, st)
         return _accepted(store, root, request, digest, clock, deadline, state != "ready")
-    except _Error as error:
-        return _reply(request, error.code, error.exit_code,
-                      state="unavailable" if error.code == "OWNER_UNAVAILABLE" else "rejected")
-    except (OSError, ValueError, TypeError, KeyError):
-        return _reply(request, "INVALID_CONFIG")
+    except (OSError, ValueError, TypeError, KeyError, _Error) as error:
+        return _submission_error(request, error, accepted=accepted)
 
 
 def refresh(owner_root: Path, request: dict, *, clock, timeout: float = 30) -> dict:
