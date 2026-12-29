@@ -436,10 +436,12 @@ class SandboxCapabilities(CapabilityFixture):
                 self.assertFalse(enclosing["network"], "offline probe shared outer network")
 
     def test_preflight_executes_all_controls_without_model(self):
-        for judge in (False, True):
-            with self.subTest(judge=judge):
-                self.admitted(flag="--preflight", judge=judge)
-                self.assert_probe_order(live=False)
+        for version in ("0.162.1", "0.180.0"):
+            self.case["version"] = "codex-cli " + version
+            for judge in (False, True):
+                with self.subTest(version=version, judge=judge):
+                    self.admitted(flag="--preflight", judge=judge)
+                    self.assert_probe_order(live=False)
 
     def test_live_stub_runs_once_only_after_all_controls(self):
         for judge in (False, True):
@@ -452,6 +454,7 @@ class SandboxCapabilities(CapabilityFixture):
                 self.assertEqual(live["schema"], judge)
 
     def test_failed_probe_refuses_at_its_stage_and_cleans_state(self):
+        self.case["version"] = "codex-cli 0.180.0"
         for failure, reached, reason in (
             ("bwrap", "bwrap", r"bwrap|bubblewrap|namespace|native profile"),
             ("profile", "profile", r"profile|native|профил"),
