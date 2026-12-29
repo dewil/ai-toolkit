@@ -19,6 +19,7 @@ import sys
 import tempfile
 import unittest
 import xml.dom.minidom
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
@@ -242,21 +243,6 @@ class SlideXmlAndPackage(unittest.TestCase):
         slide = xml.dom.minidom.parseString(part(built(md), "ppt/slides/slide1.xml"))
         self.assertEqual(len(slide.getElementsByTagName("a:tr")), 3)
 
-    def test_table_below_slide_edge_is_reported(self):
-        text = "".join(f"p{i}\n\n" for i in range(25))
-        table = "| A |\n|---|\n| 1 |\n"
-        for head in ("# Deck\n\n", "## Slide\n\n"):
-            with self.subTest(head=head):
-                err = io.StringIO()
-                with contextlib.redirect_stderr(err):
-                    built(head + text + table)
-                self.assertIn("не помещается", err.getvalue())
-                self.assertIn(head.strip("# \n"), err.getvalue())
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            built("## Slide\n\ntext\n\n" + table)
-        self.assertEqual(err.getvalue(), "")
-
     def test_plain_paragraph_has_no_bullet(self):
         s2 = part(built(self.MD), "ppt/slides/slide2.xml")
         self.assertIn("<a:buNone/>", s2)
@@ -275,6 +261,108 @@ class SlideXmlAndPackage(unittest.TestCase):
         core = part(built(self.MD, author="И. Иванов"), "docProps/core.xml")
         self.assertIn("<dc:creator>И. Иванов</dc:creator>", core)
         self.assertIn("<dc:title>Т</dc:title>", core)
+
+
+class TablePagination(unittest.TestCase):
+    NS = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+          "p": "http://schemas.openxmlformats.org/presentationml/2006/main"}
+
+    def render(self, md):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            data = built(md)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            pres = ET.fromstring(archive.read("ppt/presentation.xml"))
+            size = pres.find("p:sldSz", self.NS)
+            self.slide_width, self.slide_height = int(size.get("cx")), int(size.get("cy"))
+            ids = pres.findall("p:sldIdLst/p:sldId", self.NS)
+            slides = [ET.fromstring(archive.read(f"ppt/slides/slide{i}.xml"))
+                      for i in range(1, len(ids) + 1)]
+        return slides, err.getvalue()
+
+    def table(self, slide):
+        frame, = slide.findall(".//p:graphicFrame", self.NS)
+        pos = frame.find("p:xfrm/a:off", self.NS)
+        size = frame.find("p:xfrm/a:ext", self.NS)
+        table = frame.find(".//a:tbl", self.NS)
+        rows = table.findall("a:tr", self.NS)
+        self.assertLessEqual(int(pos.get("x")) + int(size.get("cx")), self.slide_width)
+        self.assertLessEqual(int(pos.get("y")) + int(size.get("cy")), self.slide_height)
+        self.assertEqual(sum(int(row.get("h")) for row in rows), int(size.get("cy")))
+        return table
+
+    def texts(self, element):
+        return [node.text or "" for node in element.findall(".//a:t", self.NS)]
+
+    def test_splits_rows_with_repeated_title_header_and_original_columns(self):
+        values = [f"Row {i}" for i in range(30)]
+        md = "## Report\n| Head | B |\n|---|---|\n| Row 0 | x | z |\n"
+        md += "".join(f"| {value} |\n" for value in values[1:])
+        slides, warnings = self.render(md)
+        self.assertGreater(len(slides), 1)
+        self.assertEqual(warnings, "")
+        actual = []
+        grids = []
+        for slide in slides:
+            self.assertEqual(self.texts(slide.find(".//p:sp", self.NS)), ["Report"])
+            table = self.table(slide)
+            grids.append([col.get("w") for col in table.findall("a:tblGrid/a:gridCol", self.NS)])
+            header, *rows = table.findall("a:tr", self.NS)
+            self.assertEqual(self.texts(header), ["Head", "B", ""])
+            actual.extend(self.texts(row)[0] for row in rows)
+        self.assertEqual(actual, values)
+        self.assertEqual(len(grids[0]), 3)
+        self.assertTrue(all(grid == grids[0] for grid in grids))
+
+    def test_measures_visible_cell_text_and_keeps_short_rows(self):
+        body = "word " * 36 + "end"
+        heights = []
+        for cols in (1, 4):
+            header = "|" + " H |" * cols + "\n|" + "---|" * cols
+            slides, warnings = self.render(f"## Report\n{header}\n| short |\n| **{body}** |\n")
+            self.assertEqual(warnings, "")
+            slide, = slides
+            rows = self.table(slide).findall("a:tr", self.NS)
+            self.assertEqual([int(row.get("h")) for row in rows[:2]], [370000, 370000])
+            heights.append(int(rows[2].get("h")))
+        self.assertGreater(heights[0], 370000)
+        self.assertGreater(heights[1], heights[0])
+
+    def test_headerless_table_keeps_each_row_once(self):
+        values = [f"Row {i}" for i in range(20)]
+        slides, warnings = self.render("".join(f"| {value} |\n" for value in values))
+        self.assertEqual(warnings, "")
+        self.assertGreater(len(slides), 1)
+        self.assertEqual([value for slide in slides for value in self.texts(self.table(slide))],
+                         values)
+
+    def test_moves_table_after_text_and_preserves_following_content(self):
+        text = "".join(f"p{i}\n\n" for i in range(25))
+        for head in ("# Deck", "## Report"):
+            with self.subTest(head=head):
+                slides, warnings = self.render(head + "\n\n" + text
+                                                + "| A |\n|---|\n| 1 |\n\nTail\n")
+                self.assertEqual(len(slides), 2)
+                first, second = slides
+                self.assertEqual(warnings, "")
+                self.assertNotIn("A", self.texts(first))
+                self.assertEqual(self.texts(second),
+                                 [head.lstrip("# "), "A", "1", "Tail"])
+                self.table(second)
+
+    def test_warns_about_oversized_row_and_narrow_columns(self):
+        long_text = "long word " * 250 + "end"
+        wide_row = "| " + " | ".join(["Column"] * 24) + " |"
+        slides, warnings = self.render(
+            f"## Tall\n| A |\n|---|\n| {long_text} |\n| next |\n"
+            f"## Wide\n{wide_row}\n{wide_row}\n"
+        )
+        self.assertRegex(warnings, r'"Tall".*строка 2.*не помещается')
+        self.assertRegex(warnings, r'"Wide".*слишком узкие')
+        tall, following, wide = slides
+        self.assertEqual(self.texts(self.table(tall)), ["A", long_text])
+        self.assertEqual(self.texts(self.table(following)), ["A", "next"])
+        self.assertEqual(self.texts(self.table(wide)), ["Column"] * 48)
 
 
 class Cli(unittest.TestCase):
