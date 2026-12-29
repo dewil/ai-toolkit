@@ -7,7 +7,12 @@ FAKE_HC = """#!{py}
 import json, os, sys
 d = os.environ["FAKE_HC"]; a = sys.argv[1:]
 if a[0] == "get":
-    print(json.dumps({{"address": a[1], "foreground": {{"cwd": open(d + "/cwd").read()}}}}))
+    cwd = open(d + "/cwd").read()
+    queue = os.path.expanduser("~/.local/state/ai-toolkit/portfolio-v1")
+    if os.path.exists(d + "/bad-project-after-reserve") and os.listdir(queue):
+        with open(cwd + "/.AI/project.json", "w") as out:
+            json.dump({{"project_id": 42}}, out)
+    print(json.dumps({{"address": a[1], "foreground": {{"cwd": cwd}}}}))
 elif a[0] == "send":
     open(d + "/sends", "a").write(json.dumps(a) + "\\n")
     if os.path.exists(d + "/fail"):
@@ -54,11 +59,13 @@ class StageBriefTest(unittest.TestCase):
         raw = json.dumps(f, ensure_ascii=False).encode()
         return f, raw, hashlib.sha256(raw).hexdigest()
 
-    def run_cli(self, *args, data=b"", term=None):
+    def run_cli(self, *args, data=b"", term=None, encoding=None):
         env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_HC": str(self.fake),
                "PYTHONDONTWRITEBYTECODE": "1"}
         if term:
             env["HC_TERMINAL_ID"] = term
+        if encoding:
+            env["PYTHONIOENCODING"] = encoding
         return subprocess.run([sys.executable, "-B", str(SCRIPT), *args], input=data, env=env,
                               capture_output=True, timeout=30)
 
@@ -70,9 +77,9 @@ class StageBriefTest(unittest.TestCase):
     def status(self):
         return self.run_cli("status", "--root", str(self.root["a"]), "--id", self.sid)
 
-    def receive(self, rev=1, term="tab12", sha=None):
+    def receive(self, rev=1, term="tab12", sha=None, encoding=None):
         return self.run_cli("receive", "--root", str(self.root["b"]), "--id", self.sid, "--revision", str(rev),
-                            "--sha256", sha or self.pkg(rev)[2], term=term)
+                            "--sha256", sha or self.pkg(rev)[2], term=term, encoding=encoding)
 
     def sends(self):
         p = self.fake / "sends"
@@ -136,6 +143,14 @@ class StageBriefTest(unittest.TestCase):
         (self.fake / "fail").unlink()
         self.assertEqual(self.state(self.submit(retry=True)), "pending")
 
+    def test_numeric_recipient_project_after_reserve(self):
+        (self.fake / "bad-project-after-reserve").touch()
+        r = self.submit()
+        self.assertEqual(self.state(self.status()), "pending")
+        self.assertEqual(self.sends(), [])
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(json.loads(r.stdout), json.loads(self.status().stdout))
+
     def test_receive_acceptance_and_idempotence(self):
         self.submit()
         self.assertEqual(self.state(self.status()), "pending")
@@ -158,6 +173,13 @@ class StageBriefTest(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (2, b""))
         self.assertEqual(self.state(self.status()), "pending")  # status доступен при отзыве
 
+    def test_receive_with_ascii_stdout(self):
+        self.assertEqual(self.state(self.submit()), "pending")
+        r = self.receive(encoding="ascii:strict")
+        self.assertEqual(self.state(self.status()), "received")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout.decode("ascii")), self.pkg()[0])
+
     def test_clarification_after_acceptance_only(self):
         self.submit()
         r = self.submit(rev=2)
@@ -165,8 +187,13 @@ class StageBriefTest(unittest.TestCase):
         self.receive()
         self.assertEqual(self.state(self.submit(rev=2), 2), "pending")
         self.assertEqual(self.state(self.status(), 2), "pending")
-        self.receive(rev=1)  # старый повтор не затирает уточнение
+        r = self.receive(rev=1)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), self.pkg()[0])
         self.assertEqual(self.state(self.status(), 2), "pending")
+        self.assertEqual(self.receive(rev=1, sha=self.pkg(2)[2]).returncode, 2)
+        self.assertEqual(self.receive(rev=2).returncode, 0)
+        self.assertEqual(self.receive(rev=1).returncode, 2)
 
 
     def test_no_route_no_notification(self):

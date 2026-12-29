@@ -46,6 +46,7 @@ def version(obj):
 
 
 def canonical(value, *, stage=False):
+    require(isinstance(value, str))
     key = uuid.UUID(value)
     require(str(key) == value and (not stage or key.version == 4))
     return value
@@ -194,21 +195,28 @@ def handle(args, owner, sid, raw, target, folder, fd):
 
     sender = row["sender"]
     pending = row["pending"]
-    current = pending or row["received"]
-    state = "pending" if pending else "received"
     if args.cmd == "receive":
         require(row["recipient"] == owner)
         destination = route(sender)
         require(destination == (owner, os.environ.get("HC_TERMINAL_ID")))
-        info = summary(current.encode(), state)
-        require(str(info["revision"]) == args.revision and info["sha256"] == args.sha256)
-        verify_terminal(sender, destination)
-        if pending:
-            row.update(received=current, pending=None)
-            save(path, row, fd)
-        return 0, validate(current.encode())
+        for field in ("pending", "received"):
+            text = row[field]
+            if text is None:
+                continue
+            data = text.encode()
+            obj = validate(data)
+            if str(obj["revision"]) != args.revision or hashlib.sha256(data).hexdigest() != args.sha256:
+                continue
+            verify_terminal(sender, destination)
+            if field == "pending":
+                row.update(received=text, pending=None)
+                save(path, row, fd)
+            return 0, obj
+        raise ValueError("Invalid input")
 
     require(sender == owner)
+    current = pending or row["received"]
+    state = "pending" if pending else "received"
     if args.cmd == "status":
         return 0, summary(current.encode(), state)
     require(row["recipient"] == target[0])
@@ -278,7 +286,12 @@ def main():
         code, result = handle(args, owner, sid, raw, target, folder, fd)
     finally:
         os.close(fd)
-    print(json.dumps(result, ensure_ascii=False))
+    output = json.dumps(result, ensure_ascii=False)
+    try:
+        output.encode(sys.stdout.encoding or "utf-8")
+    except UnicodeEncodeError:
+        output = json.dumps(result)
+    print(output)
     return code
 
 
