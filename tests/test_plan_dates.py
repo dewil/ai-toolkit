@@ -60,10 +60,11 @@ def plan_text(
     dict_lines=None,
     backlog=None,
     updated_line="Обновлено: 23.11 11:00 MSK. Ведет Тест.",
+    ontology_line="Онтология: еще нет",
 ) -> str:
     """Чистый план: на нем lint дает код 0 без ERROR/WARN при NOW."""
     if header is None:
-        header = ["", updated_line, "", "Цель: проверка."]
+        header = ["", updated_line, ontology_line, "", "Цель: проверка."]
     blk_rows = [BLK_ROW] if blk_rows is None else blk_rows
     work_rows = [WORK_ROW] if work_rows is None else work_rows
     risk_rows = list(RISK_ROWS) if risk_rows is None else risk_rows
@@ -576,6 +577,54 @@ class LintTests(Base):
         self.assertErrors(self.lint(plan_text(done_items=["- сделал 23.11 10:00 что-то"])))
 
     # --- WARN
+    def test_existing_ontology_link(self):
+        (self.plan.parent / "ontology.md").touch()
+        line = "Онтология: [Карта](ontology.md)"
+        self.assertClean(self.lint(plan_text(ontology_line=line)))
+
+    def test_ontology_paths_relative_to_plan_with_spaces_and_fragment(self):
+        (self.root / "Project Map.md").touch()
+        for target in ("<../Project Map.md>", "../Project Map.md",
+                       "../Project%20Map.md#overview", "<../Project Map.md#overview>"):
+            with self.subTest(target=target):
+                line = f"Онтология: [Карта]({target})"
+                self.assertClean(self.lint(plan_text(ontology_line=line)))
+
+    def test_missing_ontology_file_warns_with_path(self):
+        # Одноименный файл в рабочей папке не заменяет файл рядом с планом.
+        (self.root / "ontology.md").touch()
+        proc = self.lint(plan_text(ontology_line="Онтология: [Карта](ontology.md)"))
+        self.assertOneWarn(proc)
+        self.assertIn("ontology.md", proc.stdout)
+
+    def test_several_ontology_links_pass(self):
+        (self.plan.parent / "Map (old).md").touch()
+        (self.plan.parent / "bus, core.md").touch()
+        (self.plan.parent / "Map, [old].md").touch()
+        links = "[Карта](Map (old).md), [Шина](<bus, core.md>)"
+        for line in (links, links + ".", "[Карта](Map (old).md).",
+                     "[Карта](Map, [old].md)", "[Карта](<Map, [old].md>), [Шина](<bus, core.md>)"):
+            with self.subTest(line=line):
+                self.assertClean(self.lint(plan_text(ontology_line=f"Онтология: {line}")))
+
+    def test_each_ontology_link_is_checked(self):
+        (self.plan.parent / "map.md").touch()
+        for second, expected in (("[Шина](lost.md)", "lost.md"), ("Шина", "Онтология:")):
+            with self.subTest(second=second):
+                proc = self.lint(plan_text(ontology_line=f"Онтология: [Карта](map.md), {second}"))
+                self.assertOneWarn(proc)
+                self.assertIn(expected, proc.stdout)
+
+    def test_missing_ontology_line_warns_without_failing_all_write(self):
+        self.put_plan(plan_text(ontology_line=""))
+        self.put_data(CLEAN_DATA)
+        proc = self.run_cmd("all", write=True)
+        self.assertOneWarn(proc)
+        self.assertIn("Онтология:", proc.stdout)
+
+    def test_ontology_not_yet_created_is_clean(self):
+        self.assertClean(self.lint(plan_text(ontology_line="Онтология: еще нет")))
+
     def test_warn_updated_older_than_24h(self):
         text = plan_text(updated_line="Обновлено: 22.11 11:59 MSK.")
         self.assertOneWarn(self.lint(text))
@@ -666,10 +715,16 @@ class LintTests(Base):
 
     def test_warn_header_more_than_5_nonempty_lines(self):
         header = ["", "Обновлено: 23.11 11:00 MSK.", "Строка 2.", "Строка 3.", "Строка 4.", "", "Строка 5.", "Строка 6."]
-        self.assertOneWarn(self.lint(plan_text(header=header)))
+        proc = self.lint(plan_text(header=header))
+        errors, warnings = self.findings(proc)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(errors, [], proc.stdout)
+        self.assertIn("WARN: В шапке больше 5 непустых строк.", warnings)
+        self.assertTrue(any("Онтология:" in warning for warning in warnings), proc.stdout)
 
-    def test_header_5_nonempty_lines_no_warn(self):
-        header = ["", "Обновлено: 23.11 11:00 MSK.", "Строка 2.", "Строка 3.", "Строка 4.", "", "Строка 5."]
+    def test_header_6_nonempty_lines_with_ontology_no_warn(self):
+        header = ["", "Обновлено: 23.11 11:00 MSK.", "Онтология: еще нет",
+                  "Строка 2.", "Строка 3.", "Строка 4.", "", "Строка 5."]
         self.assertClean(self.lint(plan_text(header=header)))
 
     def test_warnings_alone_exit_0(self):
