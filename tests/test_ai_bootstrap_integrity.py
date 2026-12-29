@@ -9,7 +9,16 @@ import subprocess
 import sys
 import unittest
 
+from _isolated_test_env import isolated_test_env
 from test_ai_bootstrap import AiBootstrapContract, SCRIPT, snapshot
+
+
+def setUpModule():
+    unittest.enterModuleContext(isolated_test_env())
+    for name in ("GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIR",
+                 "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_TEMPLATE_DIR"):
+        os.environ.pop(name, None)
+    os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
 
 
 class AiBootstrapIntegrity(unittest.TestCase):

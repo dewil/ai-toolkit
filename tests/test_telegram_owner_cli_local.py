@@ -14,11 +14,17 @@ import unittest
 import uuid
 from unittest.mock import AsyncMock, Mock, patch
 
+from _isolated_test_env import isolated_telegram_env
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from telegram_session_owner import FloodWait, SendUncertain, Store
 import telegram_owner_client as client
 from telegram_owner_telethon import Telegram
 import test_telegram_session_owner_cli as fixture
+
+
+def setUpModule():
+    unittest.enterModuleContext(isolated_telegram_env())
 
 
 class ProtocolOwner(threading.Thread):

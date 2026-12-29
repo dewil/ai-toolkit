@@ -24,10 +24,16 @@ import unittest
 import uuid
 from pathlib import Path
 
+from _isolated_test_env import isolated_telegram_env
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_telegram_session_owner_fakes import mkdirs, write_file  # noqa: E402
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
+def setUpModule():
+    unittest.enterModuleContext(isolated_telegram_env())
 
 
 def _stub_telethon() -> None:
