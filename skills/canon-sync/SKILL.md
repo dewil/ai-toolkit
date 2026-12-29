@@ -24,3 +24,20 @@ description: Обновить установленный .AI канон клие
 При переходе имен review/implement/proofread учти `docs/skill-transition.md` из того же pinned SHA. Старые tracked навыки обычный sync сохраняет; для их явного снятия нужен согласованный список --retire-source в plan/apply. До согласования не удаляй файлы/исключения и не правь state вручную.
 
 Если план добавляет review/implement/proofread, но сохраняет замененные навыки как removed-upstream, это незавершенный переход: не объявляй клиента обновленным на новую схему. До apply нужен согласованный состав retire и проверка локальных дополнений по ранбуку; при отсутствии разрешения остановись на плане.
+
+## Установка gitleaks
+
+При внешнем размещении замени `python3 scripts/gitleaks-hook.py` на `ai-toolkit run gitleaks-hook.py --`. Без `--repo` используется текущий git-корень; параметр можно повторять.
+
+Бинарник устанавливает пользователь одной командой:
+
+- Linux (x86_64 или arm64), релиз GitHub в `~/.local/bin`:
+
+```bash
+(set -eu; case "$(uname -m)" in x86_64) arch=x64;; aarch64|arm64) arch=arm64;; *) echo "Unsupported architecture" >&2; exit 1;; esac; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT; curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_${arch}.tar.gz" -o "$tmp/gitleaks.tgz"; tar -xzf "$tmp/gitleaks.tgz" -C "$tmp" gitleaks; mkdir -p "$HOME/.local/bin"; install -m 755 "$tmp/gitleaks" "$HOME/.local/bin/gitleaks")
+```
+
+- macOS: `brew install gitleaks`.
+- Windows: `winget install gitleaks`.
+
+На Linux добавь `~/.local/bin` в PATH: `export PATH="$HOME/.local/bin:$PATH"`. Проверка установки: `gitleaks version`.
