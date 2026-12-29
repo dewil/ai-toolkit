@@ -175,6 +175,10 @@ def resolve_photo(photo: pathlib.Path, src_dir: pathlib.Path) -> pathlib.Path:
     sys.exit(f"нет файла фото: {photo} (искали от текущего каталога и рядом с исходником)")
 
 
+# Экранированный бэктик вне кода не открывает его. Внутри кода слеш буквален.
+INLINE_CODE_RE = re.compile(r"\\`|`([^`]+)`")
+
+
 def inline(text: str) -> str:
     """Inline-разметка одной строки в HTML.
 
@@ -194,7 +198,10 @@ def inline(text: str) -> str:
         stash.append(fragment)
         return f"\x02{len(stash) - 1}\x03"
 
-    s = re.sub(r"`([^`]+)`", lambda m: keep(f"<code>{m.group(1)}</code>"), s)
+    s = INLINE_CODE_RE.sub(
+        lambda m: keep(f"<code>{m.group(1)}</code>") if m.group(1) is not None else m.group(0),
+        s,
+    )
     # Экранированные маркеры сохраняются буквально; код уже спрятан выше.
     s = re.sub(r"\\([*`_])", lambda m: keep(m.group(1)), s)
     # HTML-сущности из исходника (&nbsp; &mdash; &#8212; &#x2014;) markdown
@@ -291,7 +298,9 @@ def strip_html_comments(md: str, *, allow_any_indent: bool = True) -> tuple[str,
         # ссылки (внутри url делимитер встречается и менять адрес нельзя).
         text = line
         if not in_comment:
-            text = re.sub(r"`[^`]*`", keep, text)
+            text = INLINE_CODE_RE.sub(
+                lambda m: keep(m) if m.group(1) is not None else m.group(0), text
+            )
             text = re.sub(r"\]\([^)\s]*\)", keep, text)
 
         i = 0

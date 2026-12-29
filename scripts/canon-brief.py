@@ -36,9 +36,9 @@ CANON_INBOX существует для тестов и нештатных ра�
 Коды возврата:
   0 - все записи сделаны (или check не нашел расхождений)
   1 - ошибка вызова (нет имени, пустой бриф, недоступен проект)
-  2 - НЕ записана очередь: бриф не доставлен, находка под угрозой
+  2 - не удалась запись в очередь или восстановление копии
   3 - очередь записана, проектная копия нет: находка в безопасности
-  4 - check нашел расхождение между проектом и очередью (без --redeliver)
+  4 - check нашел расхождение или не смог завершить сверку
 """
 
 from __future__ import annotations
@@ -265,16 +265,17 @@ def terminal_matches(slug: str, name: str) -> list[Path]:
     return sorted(found)
 
 
-def compare_copies(slug: str, root: Path) -> list[str]:
-    """Пары, где обе копии есть, но содержимое разное.
+def compare_copies(slug: str, root: Path) -> tuple[list[str], list[str]]:
+    """Имена расходящихся и непрочитанных пар копий.
 
     Без этого сверка молчала при `pending v1 / queue v2`: имена совпадают,
     значит "доставлено", а версии разные навсегда. Какая из них верна - решает
     человек, поэтому автоматически не чинится.
     """
     if not INBOX.is_dir():
-        return []
+        return [], []
     diff = []
+    unreadable = []
     for q in sorted(INBOX.glob("*.md")):
         parsed = split_queue_name(q.name) if q.is_file() else None
         if parsed is None or not parsed[1].startswith(slug + "-"):
@@ -286,12 +287,12 @@ def compare_copies(slug: str, root: Path) -> list[str]:
             if q.read_bytes() != local.read_bytes():
                 diff.append(local.name)
         except OSError:
-            continue
-    return diff
+            unreadable.append(f"{safe_line(q.name)} / {safe_line(local.name)}")
+    return diff, unreadable
 
 
-def missing_project_copies(slug: str, root: Path) -> list[Path]:
-    """Файлы очереди этого проекта, у которых нет копии в upstream-pending/.
+def missing_project_copies(slug: str, root: Path) -> dict[str, list[Path]]:
+    """Файлы очереди, сгруппированные по имени отсутствующей проектной копии.
 
     Обратное направление сверки. Без него код возврата 3 (очередь записана,
     проектная копия нет) было нечем починить, хотя правило обещало починку -
@@ -302,8 +303,8 @@ def missing_project_copies(slug: str, root: Path) -> list[Path]:
     потерю.
     """
     if not INBOX.is_dir():
-        return []
-    out = []
+        return {}
+    out: dict[str, list[Path]] = {}
     for q in sorted(INBOX.glob("*.md")):
         parsed = split_queue_name(q.name) if q.is_file() else None
         if parsed is None or not parsed[1].startswith(slug + "-"):
@@ -314,7 +315,7 @@ def missing_project_copies(slug: str, root: Path) -> list[Path]:
         if any((root / "toolkit-log" / t / name).exists()
                for t in ("upstream-applied", "upstream-rejected")):
             continue
-        out.append(q)
+        out.setdefault(name, []).append(q)
     return out
 
 
@@ -402,9 +403,13 @@ def read_body(source: str) -> str:
 
 
 def cmd_deliver(args) -> int:
-    root = Path(args.project_root).resolve()
-    if not root.is_dir():
-        die(1, f"нет каталога проекта: {root}")
+    root = Path(args.project_root)
+    try:
+        root = root.resolve()
+        if not root.is_dir() or not os.access(root, os.X_OK):
+            die(1, f"недоступен каталог проекта: {root}")
+    except (OSError, RuntimeError) as e:
+        die(1, f"недоступен каталог проекта {root}: {e}")
     name = check_name(args.name)
     slug = project_slug(root, args.slug)
     stamp = check_date(args.date)
@@ -422,15 +427,9 @@ def cmd_check(args) -> int:
     просто идут по текущему проекту.
     """
     root = Path(args.project_root).resolve()
-    sweep_temp()
     pending = root / PENDING
     slug = project_slug(root, args.slug)
     briefs = sorted(p for p in pending.glob("*.md") if p.is_file()) if pending.is_dir() else []
-    if not briefs and not missing_project_copies(slug, root):
-        print("upstream-pending пуст - проект ничего не выносил в канон"
-              if not pending.is_dir() else "upstream-pending пуст")
-        return 0
-
     stranded: list[Path] = []
     for b in briefs:
         name = b.name[:-3]
@@ -438,9 +437,13 @@ def cmd_check(args) -> int:
             continue
         stranded.append(b)
     missing_local = missing_project_copies(slug, root)
-    diverged = compare_copies(slug, root)
+    if not briefs and not missing_local:
+        print("upstream-pending пуст - проект ничего не выносил в канон"
+              if not pending.is_dir() else "upstream-pending пуст")
+        return 0
+    diverged, unreadable = compare_copies(slug, root)
 
-    if not stranded and not missing_local and not diverged:
+    if not stranded and not missing_local and not diverged and not unreadable:
         print(f"брифов: {len(briefs)}, все доставлены")
         return 0
 
@@ -455,8 +458,9 @@ def cmd_check(args) -> int:
         # имени файла очереди. Разбор неоднозначен, когда чужой слаг начинается
         # с нашего (`alp` против `alp-foo`), поэтому автоматически такие файлы
         # НЕ восстанавливаются: лишний бриф в чужом проекте хуже, чем ручной шаг
-        print(f"в очереди есть, а в проекте нет: {len(missing_local)}")
-        for q in missing_local:
+        queue_files = sorted(q for copies in missing_local.values() for q in copies)
+        print(f"в очереди есть, а в проекте нет: {len(queue_files)}")
+        for q in queue_files:
             print(f"  - {safe_line(q.name)}")
         print("  (восстановление локальной копии - только явным --restore-local:"
               " имя брифа тут выводится из имени файла очереди)")
@@ -465,6 +469,8 @@ def cmd_check(args) -> int:
         print(f"копии разошлись по содержимому: {len(diverged)}")
         for n in diverged:
             print(f"  - {safe_line(n)}")
+    for pair in unreadable:
+        sys.stderr.write(f"не удалось прочитать и сверить копии: {pair}\n")
     if not args.redeliver and not args.restore_local:
         hints = []
         if stranded:
@@ -479,10 +485,11 @@ def cmd_check(args) -> int:
         return 4
 
     failed = 0
+    incomplete = bool(diverged or unreadable)
     if not args.redeliver:
         stranded = []
     if not args.restore_local:
-        missing_local = []
+        missing_local = {}
     for b in stranded:
         # Дата - по времени файла, а не сегодняшняя: имя в очереди должно
         # говорить, когда находку нашли, иначе застрявший месяц назад бриф
@@ -495,33 +502,22 @@ def cmd_check(args) -> int:
         except (OSError, UnicodeDecodeError) as e:
             sys.stderr.write(f"НЕ доставлен {safe_line(b.name)}: {e}\n")
             failed += 1
-    for q in missing_local:
-        name = split_queue_name(q.name)[1][len(slug) + 1:] + ".md"
+    for name, copies in missing_local.items():
         try:
-            write_atomic(root / PENDING / name, q.read_bytes().decode("utf-8"))
+            versions = {q.read_bytes() for q in copies}
+            if len(versions) > 1:
+                sys.stderr.write(f"копии в очереди разошлись: {safe_line(name)}\n")
+                incomplete = True
+                continue
+            body, = versions
+            write_atomic(pending / name, body.decode("utf-8"))
             print(f"восстановлена копия в проекте: {safe_line(name)}")
         except (OSError, UnicodeDecodeError) as e:
             sys.stderr.write(f"НЕ восстановлена копия {safe_line(name)}: {e}\n")
             failed += 1
-    if diverged:
+    if incomplete:
         return 4
     return 2 if failed else 0
-
-
-def sweep_temp() -> None:
-    """Остатки временных файлов от убитых прогонов.
-
-    `mkstemp` дает уникальное имя, поэтому мусор не мешает работе, но копится
-    рядом с очередью и выглядит как ее содержимое. Уборка тут, а не при записи:
-    убитый процесс за собой убрать не может по определению.
-    """
-    if not INBOX.is_dir():
-        return
-    for t in INBOX.glob(".cb-*.tmp"):
-        try:
-            t.unlink()
-        except OSError:
-            pass
 
 
 def main() -> int:
@@ -531,7 +527,8 @@ def main() -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--project-root", default=".", help="корень проекта (по умолчанию текущий каталог)")
+    common.add_argument("--project-root", default=os.environ.get("AI_TOOLKIT_PROJECT_ROOT") or ".",
+                        help="корень проекта (по умолчанию AI_TOOLKIT_PROJECT_ROOT или текущий каталог)")
     common.add_argument("--slug", help="слаг проекта; по умолчанию выводится из имени папки")
 
     d = sub.add_parser("deliver", parents=[common],

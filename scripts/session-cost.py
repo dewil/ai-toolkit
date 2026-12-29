@@ -402,7 +402,7 @@ def snapshot(provider, path, since=None):
     else: start = 0
     if raw[:start] and not raw[:start].endswith(b"\n"): _err("checkpoint is not at a line boundary")
     if provider == "codex":
-        sid = None; model = None; vendor = "unknown"; cumulative = {k: 0 for k in TOKEN_KEYS}; per_model = defaultdict(lambda: {k: 0 for k in TOKEN_KEYS}); totals_by_model = defaultdict(lambda: {k: 0 for k in TOKEN_KEYS}); touched = set(); seen_models = set(); optional_complete = {k: True for k in ("cache_read", "cache_write", "reasoning")}; interval_optional_complete = {k: True for k in ("cache_read", "cache_write", "reasoning")}
+        sid = None; model = None; cumulative = {k: 0 for k in TOKEN_KEYS}; per_model = defaultdict(lambda: {k: 0 for k in TOKEN_KEYS}); totals_by_model = defaultdict(lambda: {k: 0 for k in TOKEN_KEYS}); touched = set(); seen_models = set(); optional_complete = {k: True for k in ("cache_read", "cache_write", "reasoning")}; interval_optional_complete = {k: True for k in ("cache_read", "cache_write", "reasoning")}
         bytepos = 0; begin = saved["offset"] if saved else 0
         for obj, rawline in zip(lines, raw.splitlines(keepends=True)):
             is_new = bytepos >= begin
@@ -416,7 +416,6 @@ def snapshot(provider, path, since=None):
                 if isinstance(payload, dict) and "model_provider" in payload:
                     provider_name = payload["model_provider"]
                     if provider_name is not None and (not isinstance(provider_name, str) or not provider_name.strip()): _err("invalid vendor metadata")
-                    if isinstance(provider_name, str): vendor = provider_name
             elif typ == "turn_context":
                 model = payload.get("model") if isinstance(payload, dict) else None
                 if not isinstance(model, str) or not model: _err("missing model")
@@ -462,8 +461,12 @@ def snapshot(provider, path, since=None):
             if not isinstance(current, str) or not current or not isinstance(mod, str) or not mod: _err("missing message id or model")
             usage = message.get("usage")
             if not isinstance(usage, dict) or not usage: continue
-            base_input = usage.get("input_tokens"); cache_read = usage.get("cache_read_input_tokens", 0); cache_write = usage.get("cache_creation_input_tokens", 0); output = usage.get("output_tokens")
-            if not _integer(base_input) or not _integer(output) or not _integer(cache_read) or not _integer(cache_write): _err("invalid Claude usage")
+            base_input = usage.get("input_tokens"); output = usage.get("output_tokens")
+            if not _integer(base_input) or not _integer(output): _err("invalid Claude usage")
+            cache_read = usage.get("cache_read_input_tokens")
+            cache_write = usage.get("cache_creation_input_tokens")
+            if not _integer(cache_read): _err("missing or invalid Claude cache_read_input_tokens")
+            if not _integer(cache_write): _err("missing or invalid Claude cache_creation_input_tokens")
             values = {"input": base_input + cache_read + cache_write, "output": output,
                       "cache_read": cache_read, "cache_write": cache_write, "reasoning": None}
             if current in by_id and by_id[current][0] != mod: _err("conflicting model for message")
@@ -511,7 +514,7 @@ def snapshot(provider, path, since=None):
         begin = saved["offset"]
         if len(raw) <= begin: continue
         source = {"session_id": sid, "provider": provider, "begin": begin, "end": len(raw), "source_file": str(path), "prefix_sha256": hashlib.sha256(raw[:len(raw)]).hexdigest()}
-        records.append({"id": f"{provider}:{sid}:{begin}:{len(raw)}:{mod}", "role": "author", "vendor": vendor if provider == "codex" else "unknown", "model": mod, "platform": "codex" if provider == "codex" else "claude-code", "access": "unknown", "status": "measured", "source": source, "tokens": rec_tokens})
+        records.append({"id": f"{provider}:{sid}:{begin}:{len(raw)}:{mod}", "role": "author", "vendor": "unknown", "model": mod, "platform": "codex" if provider == "codex" else "claude-code", "access": "unknown", "status": "measured", "source": source, "tokens": rec_tokens})
     print(json.dumps({"schema_version": 1, "provider": provider, "session_id": sid, "source_file": str(path), "begin": saved["offset"], "end": len(raw), "prefix_sha256": digest, "records": records, "checkpoint": checkpoint}, ensure_ascii=False, indent=2)); return 0
 
 
@@ -523,7 +526,7 @@ def render_task(data):
     for r in data["rows"]:
         if r["measured_total"] is None: continue
         t = r["measured_tokens"]; money = ", ".join(f"{m['amount']} {m['currency']} {m['kind']}" for m in r["money"]) or "unknown"
-        vals = [r[k] for k in ("role", "vendor", "model", "platform", "access")]+[t[k] if t[k] is not None else "unknown" for k in ("input", "cache_read", "cache_write", "output", "reasoning")]+[r["measured_total"], money, "partial" if r["unknown_records"] else "measured"]
+        vals = [r[k] for k in ("role", "vendor", "model", "platform", "access")]+[t[k] if t[k] is not None else "unknown" for k in ("input", "cache_read", "cache_write", "output", "reasoning")]+[r["measured_total"], money, "partial" if r["unknown_records"] else "complete"]
         print("| " + " | ".join(esc(v) for v in vals) + " |")
     if data["missing_records"]:
         print("\nНепокрытые вызовы:")

@@ -303,11 +303,12 @@ class Hardening(Base):
         self.deliver(body="# новое\n")
         self.assertEqual((self.inbox / self.queue()[0]).stat().st_mode & 0o777, 0o644)
 
-    def test_stale_temp_files_swept(self):
+    def test_check_keeps_temp_files(self):
+        """По имени не отличить остаток убитой записи от чужой живой."""
         self.inbox.mkdir(parents=True, exist_ok=True)
         (self.inbox / ".cb-abc.tmp").write_text("мусор")
         self.check()
-        self.assertEqual([p.name for p in self.inbox.glob(".cb-*.tmp")], [])
+        self.assertEqual([p.name for p in self.inbox.glob(".cb-*.tmp")], [".cb-abc.tmp"])
 
     def test_control_chars_in_name_do_not_forge_lines(self):
         """Вывод check читается построчно наблюдением toolkit-репо."""

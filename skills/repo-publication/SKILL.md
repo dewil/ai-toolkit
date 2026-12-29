@@ -51,6 +51,7 @@ def git(*args):
 def emit(**fields):
     print(json.dumps(fields, ensure_ascii=True))
 
+os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"  # история исходная, без подмены через git replace
 try:
     names = sys.argv[1] == "--names"
     if sys.argv[1] == "--file":
@@ -108,7 +109,7 @@ try:
                 if path not in seen_names:
                     scan(os.fsdecode(path), None, "history_count")
                     seen_names.add(path)
-            elif oid not in seen:
+            elif oid not in seen and (not only or only.search(os.fsdecode(path))):
                 seen.add(oid)
                 blobs.append((oid, path))
     if blobs:
