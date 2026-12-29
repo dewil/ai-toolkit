@@ -194,23 +194,47 @@ def _repeat(root, request, store, *, explicit_expiry=False):
 
 def execute(route, request, args, *, dry=False):
     root = route.account_root(request["account"])
-    if getattr(args, "request_id", None):
-        path = root / "outbox" / request["request_id"] / "request.json"
-        if client._inspect(route.store, path) is not None:
-            _repeat(root, request, route.store,
-                    explicit_expiry=getattr(args, "expires_at", None) is not None)
     # stdout stays a single JSON object; the id is available before any wait.
     print(request["request_id"], file=sys.stderr, flush=True)
+    clock = Clock()
+    if getattr(args, "request_id", None):
+        explicit_expiry = getattr(args, "expires_at", None) is not None
+        if dry:
+            path = root / "outbox" / request["request_id"] / "request.json"
+            if client._inspect(route.store, path) is not None:
+                _repeat(root, request, route.store, explicit_expiry=explicit_expiry)
+        else:
+            repeated = client._repeat_submission(route.store, root, request, clock, args.timeout,
+                                                 explicit_expiry=explicit_expiry)
+            if repeated is not None:
+                return repeated
     if dry:
         registry = route.installation(root)
         if route.registry is not None or client._inspect(route.store, registry) is not None:
             return client.dry_run(root, request, installation_config=registry,
-                                  clock=Clock(), store=route.store)
+                                  clock=clock, store=route.store)
         return client.dry_run(root, request, installation_config=None,
-                              clock=Clock(), store=route.store)
+                              clock=clock, store=route.store)
     extra = {} if route.registry is None else {"installation_config": route.installation(root)}
-    return client.submit(root, request, clock=Clock(), timeout=args.timeout,
-                         store=route.store, **extra)
+    reply = client.submit(root, request, clock=clock, timeout=args.timeout,
+                          store=route.store, **extra)
+    if request["operation"] == "send" and reply.get("code") == "UNSAFE_PATH":
+        rid = request["request_id"]
+        receipt = client.status(root, rid, clock=clock)
+        digest = hashlib.sha256(client._json(request)).hexdigest()
+        if receipt.get("request_id") != rid:
+            return reply
+        if receipt.get("code") == "WAIT_TIMEOUT":
+            return client._wait_timeout(request)
+        if receipt.get("request_hash") == digest:
+            if not client._valid_receipt(receipt):
+                return client._wait_timeout(request)
+            if receipt["state"] == "queued":
+                return client._queued(request, receipt)
+            if receipt["state"] == "sending":
+                return client._wait_timeout(request, receipt)
+            return receipt
+    return reply
 
 
 def _proofread_rejection(request, supplied, expected):
