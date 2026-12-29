@@ -12,7 +12,11 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_telegram_albums as fixtures
 
-tgs, tgs_one = fixtures.tgs, fixtures.tgs_one
+
+def setUpModule():
+    global tgs, tgs_one
+    fixtures.setUpModule()
+    tgs, tgs_one = fixtures.tgs, fixtures.tgs_one
 
 
 class AlbumFailures(unittest.TestCase):
