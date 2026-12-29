@@ -41,7 +41,9 @@ import os
 import pathlib
 import re
 import sys
+import textwrap
 import zipfile
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from xml.sax.saxutils import escape
 
@@ -263,20 +265,44 @@ def textbox(shape_id: int, name: str, x: int, y: int, cx: int, cy: int,
     )
 
 
-ROW_H = 370000          # высота строки таблицы, EMU (~0.4 см при 14pt)
+ROW_H = 370000          # минимальная высота строки таблицы, EMU
 PARA_H = 330000         # оценка высоты текстовой строки 18pt с интервалом
 TABLE_FONT = 1400
+CELL_INSET = 45720
 
 
-def table_xml(shape_id: int, spec: dict, x: int, y: int, cx: int) -> tuple[str, int]:
-    """graphicFrame с таблицей. Возвращает (xml, занятая высота).
+def table_row_heights(spec: dict, colw: int, room: int, title: str) -> list[int]:
+    # 127 EMU за сотую пункта. Средняя ширина знака и межстрочный
+    # интервал взяты с запасом, перенос оценивается по словам.
+    font = TABLE_FONT * 127
+    chars = max(1, (colw - 2 * CELL_INSET) // (font * 2 // 3))
+    if chars < 6:
+        print(f'{title}: слишком узкие колонки таблицы, сократи их число', file=sys.stderr)
+    wrapper = textwrap.TextWrapper(width=chars)
+    heights = []
+    for i, row in enumerate(spec["rows"]):
+        lines = max(len(wrapper.wrap(unescape_md(text))) for text in row)
+        height = max(ROW_H, 2 * CELL_INSET + lines * (font * 13 // 10))
+        limit = room
+        if spec["header"] and len(spec["rows"]) > 1:
+            limit -= heights[0] if i else ROW_H  # оставляем место под строку данных
+        if height > limit:
+            print(f'{title}: строка {i + 1} таблицы не помещается по высоте. '
+                  'Сократи текст ячеек, иначе он может обрезаться',
+                  file=sys.stderr)
+            height = max(ROW_H, limit - CELL_INSET)  # отступ от края слайда
+        heights.append(height)
+    return heights
+
+
+def table_xml(shape_id: int, rows: list[list[str]], heights: list[int], header: bool,
+              ncols: int, x: int, y: int, cx: int) -> str:
+    """graphicFrame с частью таблицы на одном слайде.
 
     Границы и заливка шапки задаются в каждой ячейке явно (`a:tcPr`), а не
     через `tableStyleId`: тема таблиц - отдельная часть пакета, без нее
     PowerPoint показал бы таблицу вообще без линий.
     """
-    rows = spec["rows"]
-    ncols = max(len(r) for r in rows)
     colw = cx // ncols
     grid = "".join(f'<a:gridCol w="{colw}"/>' for _ in range(ncols))
     line = ('<a:lnL w="12700" cap="flat"><a:solidFill><a:srgbClr val="9E9E9E"/>'
@@ -284,8 +310,8 @@ def table_xml(shape_id: int, spec: dict, x: int, y: int, cx: int) -> tuple[str, 
     borders = line + line.replace("lnL", "lnR") + line.replace("lnL", "lnT") \
         + line.replace("lnL", "lnB")
     trs = []
-    for i, row in enumerate(rows):
-        head = spec["header"] and i == 0
+    for i, (row, height) in enumerate(zip(rows, heights)):
+        head = header and i == 0
         cells = list(row) + [""] * (ncols - len(row))
         tcs = []
         for text in cells:
@@ -299,34 +325,33 @@ def table_xml(shape_id: int, spec: dict, x: int, y: int, cx: int) -> tuple[str, 
                     if head else "")
             tcs.append(
                 f'<a:tc><a:txBody><a:bodyPr/><a:lstStyle/>{para}</a:txBody>'
-                f'<a:tcPr marL="45720" marR="45720" anchor="ctr">{borders}{fill}</a:tcPr></a:tc>'
+                f'<a:tcPr marL="{CELL_INSET}" marR="{CELL_INSET}" anchor="ctr">'
+                f'{borders}{fill}</a:tcPr></a:tc>'
             )
-        trs.append(f'<a:tr h="{ROW_H}">{"".join(tcs)}</a:tr>')
-    height = ROW_H * len(rows)
-    xml = (
+        trs.append(f'<a:tr h="{height}">{"".join(tcs)}</a:tr>')
+    return (
         "<p:graphicFrame>"
         f'<p:nvGraphicFramePr><p:cNvPr id="{shape_id}" name="Table {shape_id}"/>'
         '<p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr>'
         "<p:nvPr/></p:nvGraphicFramePr>"
-        f'<p:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{height}"/></p:xfrm>'
+        f'<p:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{sum(heights)}"/></p:xfrm>'
         '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">'
-        f'<a:tbl><a:tblPr firstRow="{1 if spec["header"] else 0}"/>'
+        f'<a:tbl><a:tblPr firstRow="{int(header)}"/>'
         f"<a:tblGrid>{grid}</a:tblGrid>{''.join(trs)}</a:tbl>"
         "</a:graphicData></a:graphic></p:graphicFrame>"
     )
-    return xml, height
 
 
-def slide_xml(slide: dict) -> str:
-    shapes = []
+def render_slide(slide: dict) -> Iterator[str]:
+    title_shapes = []
     is_title = slide.get("is_title", False)
     slide_bottom = EMU_H - EMU_H // 20
     if is_title:
         left, width = EMU_W // 10, EMU_W * 8 // 10
         body_top = EMU_H * 52 // 100
         bottom = body_top + EMU_H * 2 // 10
-        shape_id, font_size = 3, 2000
-        shapes.append(textbox(
+        first_shape_id, font_size = 3, 2000
+        title_shapes.append(textbox(
             2, "Title", left, EMU_H * 3 // 10, width, EMU_H * 2 // 10,
             f'<a:p><a:pPr algn="ctr"><a:buNone/></a:pPr>{"".join(run_xml(t, s or "b", 4000) for t, s in [(slide["title"], "")])}</a:p>',
             anchor="b",
@@ -335,9 +360,9 @@ def slide_xml(slide: dict) -> str:
         left, width = EMU_W // 20, EMU_W * 9 // 10
         body_top = EMU_H // 5
         bottom = slide_bottom
-        shape_id, font_size = 4, 1800
+        first_shape_id, font_size = 4, 1800
         if slide["title"]:
-            shapes.append(textbox(
+            title_shapes.append(textbox(
                 2, "Title", left, EMU_H // 20, width, EMU_H // 8,
                 f'<a:p><a:pPr><a:buNone/></a:pPr>{run_xml(slide["title"], "b", 2800)}</a:p>',
             ))
@@ -345,7 +370,8 @@ def slide_xml(slide: dict) -> str:
             body_top = EMU_H // 10
 
     # Текст и таблицы идут сверху вниз в порядке исходника.
-    cursor, buf = body_top, []
+    shapes, cursor, shape_id = title_shapes.copy(), body_top, first_shape_id
+    buf = []
     line_height = ROW_H if is_title else PARA_H
 
     def flush_text(height: int) -> None:
@@ -361,20 +387,41 @@ def slide_xml(slide: dict) -> str:
 
     for lvl, payload in slide["paras"]:
         if lvl == "table":
-            flush_text(len(buf) * line_height)
-            xml, used = table_xml(shape_id, payload, left, cursor, width)
-            shapes.append(xml)
-            if cursor + used > EMU_H:
-                print(f"слайд \"{slide['title'] or 'без заголовка'}\": таблица не помещается по высоте, "
-                      "раздели слайд", file=sys.stderr)
-            cursor += used + PARA_H // 2   # воздух под таблицей
-            shape_id += 1
+            flush_text(min(len(buf) * line_height, EMU_H - cursor))
+            rows, header = payload["rows"], payload["header"]
+            ncols = max(len(row) for row in rows)
+            title = f'слайд "{slide["title"] or "без заголовка"}"'
+            heights = table_row_heights(payload, width // ncols, EMU_H - body_top, title)
+            # Шапка занимает место во всех частях, включая первую.
+            head = int(header and len(rows) > 1)
+            start = head
+            while start < len(rows):
+                end, used = start, sum(heights[:head])
+                while end < len(rows) and cursor + used + heights[end] <= EMU_H:
+                    used += heights[end]
+                    end += 1
+                if end == start:
+                    yield slide_xml(shapes)
+                    shapes, cursor, shape_id = title_shapes.copy(), body_top, first_shape_id
+                    continue
+                shapes.append(table_xml(shape_id, rows[:head] + rows[start:end],
+                                        heights[:head] + heights[start:end], header,
+                                        ncols, left, cursor, width))
+                cursor += used + PARA_H // 2   # воздух под таблицей
+                shape_id += 1
+                start = end
             bottom = slide_bottom
         else:
+            if cursor + ROW_H > EMU_H:
+                yield slide_xml(shapes)
+                shapes, cursor, shape_id = title_shapes.copy(), body_top, first_shape_id
             buf.append(para_xml(lvl, payload, font_size, centered=is_title))
     # Хвост текста получает оставшуюся высоту.
     flush_text(max(bottom - cursor, PARA_H))
+    yield slide_xml(shapes)
 
+
+def slide_xml(shapes: list[str]) -> str:
     return (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
@@ -523,7 +570,15 @@ def core_props(author: str, title: str) -> str:
     )
 
 
+def render_slides(slides: list[dict]) -> list[str]:
+    return [page for slide in slides for page in render_slide(slide)]
+
+
 def build(slides: list[dict], author: str, title: str) -> bytes:
+    return build_package(render_slides(slides), author, title)
+
+
+def build_package(slides: list[str], author: str, title: str) -> bytes:
     n = len(slides)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -552,7 +607,7 @@ def build(slides: list[dict], author: str, title: str) -> bytes:
         ]))
         z.writestr("ppt/theme/theme1.xml", THEME)
         for i, slide in enumerate(slides, start=1):
-            z.writestr(f"ppt/slides/slide{i}.xml", slide_xml(slide))
+            z.writestr(f"ppt/slides/slide{i}.xml", slide)
             z.writestr(f"ppt/slides/_rels/slide{i}.xml.rels", rels([
                 ("rId1", f"{REL}/slideLayout", "../slideLayouts/slideLayout1.xml"),
             ]))
@@ -578,10 +633,11 @@ def main() -> int:
         sys.exit(f"пустой исходник: {args.src} (ни заголовков, ни текста)")
     title = args.title or h1 or args.src.stem
 
-    data = build(slides, author, title)
+    pages = render_slides(slides)
+    data = build_package(pages, author, title)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(data)
-    print(f"ok: {out} ({out.stat().st_size // 1024} KB, слайдов: {len(slides)}, автор: {author})")
+    print(f"ok: {out} ({out.stat().st_size // 1024} KB, слайдов: {len(pages)}, автор: {author})")
     return 0
 
 
