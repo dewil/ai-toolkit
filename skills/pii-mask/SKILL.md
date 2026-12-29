@@ -63,7 +63,7 @@ rm -rf "$D"; [ $RC -eq 0 ] || echo "!!! проба маскирования уп
 
 ### Отдельный запуск дочернего Codex на Linux
 
-Поддержан только фактически проверенный маршрут: Linux, bubblewrap и Codex CLI 0.162.1 с bundled Code Mode host через установленный `scripts/codex-sandbox.py --mode eval`. Используй скрипт из установленного канона. При внешнем размещении подставь `ai-toolkit run --root "$PII_PROJECT_ROOT" codex-sandbox.py --` вместо `python3 "$PII_PROJECT_ROOT/scripts/codex-sandbox.py"` в обеих командах ниже. Дальше передавай те же аргументы. Локальный клон канона не искать. Другие CLI-версии, оболочки и ОС не сертифицированы.
+Маршрут для Linux использует bubblewrap и Codex CLI со штатным Code Mode host через `scripts/codex-sandbox.py --mode eval`. Перед обработкой требуется успешный offline preflight на установленном экземпляре CLI. Скрипт проверяет формат версии, обязательные флаги, работу нативного профиля изоляции и Code Mode host, а также загрузку строгой конфигурации `exec`. Используй скрипт из установленного канона. При внешнем размещении подставь `ai-toolkit run --root "$PII_PROJECT_ROOT" codex-sandbox.py --` вместо `python3 "$PII_PROJECT_ROOT/scripts/codex-sandbox.py"` в обеих командах ниже. Дальше передавай те же аргументы. Локальный клон канона не искать.
 
 Создай две новые пустые временные папки: рабочую для дочернего Codex и приватную для mapping и восстановленного ответа. Оставь исходник на локальном пути вне workspace и runtime mounts. Песочница показывает дочернему Codex read-only runtime mounts: `/usr`, `/bin`, `/lib`, `/lib64`, `/sbin`, выбранные файлы `/etc/ssl`, `/etc/ca-certificates`, `/etc/resolv.conf`, `/etc/hosts`, `/etc/passwd`, `/etc/localtime`, а также установленные каталоги Codex package/native binaries и Node runtime. Исходник и приватная папка должны быть обычными локальными путями вне этих mounts; путь исходника после разрешения symlink-ов также должен быть вне них. Произвольные пути как вход этим маршрутом не поддерживаются. Укажи `PII_PROJECT_ROOT` как корень клиентского проекта, где установлен скрипт, а `PII_SOURCE` - путь к исходнику. Не копируй в workspace каталог задачи, репозиторий, историю git, конфиги, произвольные файлы, оригинал или mapping; не создавай там копии, hardlink-и или symlink-и на них. Права `0700` на папки не защищают от другого процесса того же UID.
 
@@ -78,7 +78,7 @@ pii-mask mask "$PII_SOURCE" -o "$PII_WORKSPACE/input.masked.md" --mapping "$PII_
 
 Проведи обязательную проверку остаточных ПД из раздела ["Что проверить после маскировки"](#что-проверить-после-маскировки) до запуска дочерней модели. Если проверка не пройдена - остановись. В свежем workspace находится только проверенный `input.masked.md`; оригинал, mapping и будущий final output находятся вне workspace и runtime mounts песочницы.
 
-Сначала выполни offline preflight. Он использует синтетическую авторизацию и модель-заполнитель, не читает реальную авторизацию и не вызывает модель:
+Сначала выполни offline preflight. Эта команда использует синтетическую авторизацию и модель-заполнитель, не читает реальную авторизацию и не вызывает модель. Для допуска требуется код завершения `0` именно от `--preflight`:
 
 ```bash
 python3 "$PII_PROJECT_ROOT/scripts/codex-sandbox.py" --mode eval --root "$PII_WORKSPACE" --model synthetic-never-called --preflight
@@ -100,7 +100,7 @@ pii-mask unmask "$PII_WORKSPACE/answer.masked.md" --mapping "$PII_PRIVATE/input.
 
 Eval создает отдельные state и strict config; не переиспользуй пользовательский `CODEX_HOME`, plugins, MCP, hooks или git history. Обычные режимы `audit` и `implement` с пользовательским состоянием или worktree не заменяют этот маршрут. Если нативная изоляция недоступна или preflight завершился ошибкой, остановись: unsandboxed fallback запрещен.
 
-Проверки подтвердили чтение masked input и запись masked output, а также отказ чтения известных путей оригинала и mapping, абсолютных и относительных symlink-алиасов, `/proc/1/root` и алиасов private state. Уже помещенная в workspace копия оригинала или hardlink читаемы: безопасность зависит от чистого staging и не защищает от ошибки подготовки. Offline file probes и Code Mode readiness, как и mask/unmask roundtrip на синтетике, являются техническими canary. Они не подтверждают полный live SDD, текущую родительскую сессию или другие версии Codex, вендоров и ОС.
+Проверки подтвердили чтение masked input и запись masked output, а также отказ чтения известных путей оригинала и mapping, абсолютных и относительных symlink-алиасов, `/proc/1/root` и алиасов private state. Уже помещенная в workspace копия оригинала или hardlink читаемы: безопасность зависит от чистого staging и не защищает от ошибки подготовки. Offline file probes и Code Mode readiness, как и mask/unmask roundtrip на синтетике, являются техническими canary. Их результаты относятся к проверенной конфигурации дочернего запуска. Полный live SDD, текущая родительская сессия и другие вендоры и ОС требуют отдельных проверок.
 
 ## Когда включать `--audit`
 
