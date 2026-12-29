@@ -175,14 +175,15 @@ def parse_md(text: str) -> tuple[str | None, list[dict]]:
             fence = m.group(1)
             continue
         if stripped.startswith("# ") and not stripped.startswith("## "):
-            if title is None and current is None:
-                title = unescape_md(stripped[2:].strip())
+            heading = unescape_md(stripped[2:].strip())
+            if title is None:
+                title = heading
+            if current is None:
                 ensure(None)  # титульный: paras станут подтитулом
                 current["is_title"] = True
-                current["title"] = title
-                continue
-            # второй H1 трактуем как обычный слайд - не плодим титулы
-            ensure(unescape_md(stripped[2:].strip()))
+                current["title"] = heading
+            else:
+                ensure(heading)
             continue
         if stripped.startswith("## "):
             ensure(unescape_md(stripped[3:].strip()))
@@ -201,13 +202,13 @@ def parse_md(text: str) -> tuple[str | None, list[dict]]:
             if current is None:
                 ensure(None)
             cells = [c.strip() for c in stripped.strip("|").split("|")]
-            # строка-разделитель (|---|---|) только помечает шапку, в тело не идет
-            if all(re.fullmatch(r":?-{1,}:?", c) for c in cells if c):
-                if current["paras"] and current["paras"][-1][0] == "table":
-                    current["paras"][-1][1]["header"] = True
-                continue
             if current["paras"] and current["paras"][-1][0] == "table":
-                current["paras"][-1][1]["rows"].append(cells)
+                table = current["paras"][-1][1]
+                if (len(table["rows"]) == 1 and not table["header"]
+                        and all(re.fullmatch(r":?-+:?", c) for c in cells)):
+                    table["header"] = True
+                else:
+                    table["rows"].append(cells)
             else:
                 current["paras"].append(("table", {"rows": [cells], "header": False}))
             continue
@@ -236,9 +237,11 @@ def run_xml(text: str, style: str, size: int) -> str:
     return f"<a:r><a:rPr{props}>{font}</a:rPr><a:t{space}>{clean(text)}</a:t></a:r>"
 
 
-def para_xml(lvl: int | None, runs: list[tuple[str, str]], size: int) -> str:
+def para_xml(lvl: int | None, runs: list[tuple[str, str]], size: int, *,
+             centered: bool = False) -> str:
     if lvl is None:
-        ppr = "<a:pPr><a:buNone/></a:pPr>"
+        align = ' algn="ctr"' if centered else ""
+        ppr = f"<a:pPr{align}><a:buNone/></a:pPr>"
     else:
         indent = f' marL="{342900 * (lvl + 1)}" indent="-342900"'
         char = "•" if lvl == 0 else "-"
@@ -316,59 +319,61 @@ def table_xml(shape_id: int, spec: dict, x: int, y: int, cx: int) -> tuple[str, 
 
 def slide_xml(slide: dict) -> str:
     shapes = []
-    if slide.get("is_title"):
+    is_title = slide.get("is_title", False)
+    slide_bottom = EMU_H - EMU_H // 20
+    if is_title:
+        left, width = EMU_W // 10, EMU_W * 8 // 10
+        body_top = EMU_H * 52 // 100
+        bottom = body_top + EMU_H * 2 // 10
+        shape_id, font_size = 3, 2000
         shapes.append(textbox(
-            2, "Title", EMU_W // 10, EMU_H * 3 // 10, EMU_W * 8 // 10, EMU_H * 2 // 10,
+            2, "Title", left, EMU_H * 3 // 10, width, EMU_H * 2 // 10,
             f'<a:p><a:pPr algn="ctr"><a:buNone/></a:pPr>{"".join(run_xml(t, s or "b", 4000) for t, s in [(slide["title"], "")])}</a:p>',
             anchor="b",
         ))
-        if slide["paras"]:
-            sub = "".join(
-                para_xml(lvl, runs, 2000) if lvl is not None else (
-                    '<a:p><a:pPr algn="ctr"><a:buNone/></a:pPr>'
-                    + ("".join(run_xml(t, s, 2000) for t, s in runs) or "<a:endParaRPr/>")
-                    + "</a:p>"
-                )
-                for lvl, runs in slide["paras"]
-            )
-            shapes.append(textbox(3, "Subtitle", EMU_W // 10, EMU_H * 52 // 100,
-                                  EMU_W * 8 // 10, EMU_H * 2 // 10, sub))
     else:
+        left, width = EMU_W // 20, EMU_W * 9 // 10
         body_top = EMU_H // 5
+        bottom = slide_bottom
+        shape_id, font_size = 4, 1800
         if slide["title"]:
             shapes.append(textbox(
-                2, "Title", EMU_W // 20, EMU_H // 20, EMU_W * 9 // 10, EMU_H // 8,
+                2, "Title", left, EMU_H // 20, width, EMU_H // 8,
                 f'<a:p><a:pPr><a:buNone/></a:pPr>{run_xml(slide["title"], "b", 2800)}</a:p>',
             ))
         else:
             body_top = EMU_H // 10
-        # текст и таблицы идут сверху вниз в порядке исходника: копим текстовые
-        # абзацы, а на каждой таблице сбрасываем накопленное отдельным блоком
-        left, width = EMU_W // 20, EMU_W * 9 // 10
-        bottom = EMU_H - EMU_H // 20
-        cursor, shape_id, buf = body_top, 4, []
 
-        def flush_text(height: int) -> None:
-            nonlocal cursor, shape_id, buf
-            if not buf:
-                return
-            shapes.append(textbox(shape_id, f"Body {shape_id}", left, cursor,
-                                  width, max(height, ROW_H), "".join(buf)))
-            cursor += height
+    # Текст и таблицы идут сверху вниз в порядке исходника.
+    cursor, buf = body_top, []
+    line_height = ROW_H if is_title else PARA_H
+
+    def flush_text(height: int) -> None:
+        nonlocal cursor, shape_id, buf
+        if not buf:
+            return
+        name = "Subtitle" if shape_id == 3 else f"Body {shape_id}"
+        shapes.append(textbox(shape_id, name, left, cursor,
+                              width, max(height, ROW_H), "".join(buf)))
+        cursor += height
+        shape_id += 1
+        buf = []
+
+    for lvl, payload in slide["paras"]:
+        if lvl == "table":
+            flush_text(len(buf) * line_height)
+            xml, used = table_xml(shape_id, payload, left, cursor, width)
+            shapes.append(xml)
+            if cursor + used > EMU_H:
+                print(f"слайд \"{slide['title'] or 'без заголовка'}\": таблица не помещается по высоте, "
+                      "раздели слайд", file=sys.stderr)
+            cursor += used + PARA_H // 2   # воздух под таблицей
             shape_id += 1
-            buf = []
-
-        for lvl, payload in slide["paras"]:
-            if lvl == "table":
-                flush_text(len(buf) * PARA_H)
-                xml, used = table_xml(shape_id, payload, left, cursor, width)
-                shapes.append(xml)
-                cursor += used + PARA_H // 2   # воздух под таблицей
-                shape_id += 1
-            else:
-                buf.append(para_xml(lvl, payload, 1800))
-        # хвост текста забирает остаток слайда - ему и переносить при переполнении
-        flush_text(max(bottom - cursor, PARA_H))
+            bottom = slide_bottom
+        else:
+            buf.append(para_xml(lvl, payload, font_size, centered=is_title))
+    # Хвост текста получает оставшуюся высоту.
+    flush_text(max(bottom - cursor, PARA_H))
 
     return (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'

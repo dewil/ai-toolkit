@@ -227,6 +227,36 @@ class SlideXmlAndPackage(unittest.TestCase):
         self.assertIn('char="-"', s2)
         self.assertIn('b="1"', s2)
 
+    def test_table_keeps_dash_only_data_row(self):
+        md = "## Table\n\n| A | B |\n| --- | --- |\n| - | - |\n| 1 | 2 |\n"
+        slide = xml.dom.minidom.parseString(part(built(md), "ppt/slides/slide1.xml"))
+        table, = slide.getElementsByTagName("a:tbl")
+        rows = [
+            [cell.firstChild.data for cell in row.getElementsByTagName("a:t")]
+            for row in table.getElementsByTagName("a:tr")
+        ]
+        self.assertEqual(rows, [["A", "B"], ["-", "-"], ["1", "2"]])
+
+    def test_empty_second_row_is_data(self):
+        md = "## Table\n\n| A | B |\n| | |\n| x | y |\n"
+        slide = xml.dom.minidom.parseString(part(built(md), "ppt/slides/slide1.xml"))
+        self.assertEqual(len(slide.getElementsByTagName("a:tr")), 3)
+
+    def test_table_below_slide_edge_is_reported(self):
+        text = "".join(f"p{i}\n\n" for i in range(25))
+        table = "| A |\n|---|\n| 1 |\n"
+        for head in ("# Deck\n\n", "## Slide\n\n"):
+            with self.subTest(head=head):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    built(head + text + table)
+                self.assertIn("не помещается", err.getvalue())
+                self.assertIn(head.strip("# \n"), err.getvalue())
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            built("## Slide\n\ntext\n\n" + table)
+        self.assertEqual(err.getvalue(), "")
+
     def test_plain_paragraph_has_no_bullet(self):
         s2 = part(built(self.MD), "ppt/slides/slide2.xml")
         self.assertIn("<a:buNone/>", s2)
