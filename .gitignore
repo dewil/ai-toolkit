@@ -5,7 +5,7 @@ __pycache__/
 .claude/worktrees/
 
 # Локальные рабочие заметки по разработке канона.
-# Не публикуются в репо (см. rules/docs-maintenance.md).
+# Не публикуются в репо (см. rules/task-files.md).
 docs/
 .obsidian/
 

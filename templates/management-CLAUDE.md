@@ -13,6 +13,8 @@
 @.claude/rules/typography-ru.md
 @.claude/rules/subagents-usage.md
 @.claude/rules/docs-maintenance.md
+@.claude/rules/task-files.md
+@.claude/rules/cleanup.md
 @.claude/rules/meetings.md
 @.claude/rules/tasks-tracking.md
 @.claude/rules/artifacts-structure.md
