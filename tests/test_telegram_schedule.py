@@ -33,6 +33,9 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
+from zoneinfo import ZoneInfo
+
+from _isolated_test_env import isolated_telegram_env
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 
@@ -48,13 +51,16 @@ _telethon_stub = mock.MagicMock()
 _telethon_stub.utils.get_attributes.return_value = ([], None)
 sys.modules.setdefault("telethon", _telethon_stub)
 
-_spec = importlib.util.spec_from_file_location("tgsend_sched", SCRIPTS / "telegram-send.py")
-tgs = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(tgs)
+def setUpModule():
+    global tgs, tgs_one
+    unittest.enterModuleContext(isolated_telegram_env())
+    spec = importlib.util.spec_from_file_location("tgsend_sched", SCRIPTS / "telegram-send.py")
+    tgs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tgs)
 
-_spec_one = importlib.util.spec_from_file_location("tgsend_one_sched", SCRIPTS / "telegram-send-one.py")
-tgs_one = importlib.util.module_from_spec(_spec_one)
-_spec_one.loader.exec_module(tgs_one)
+    spec = importlib.util.spec_from_file_location("tgsend_one_sched", SCRIPTS / "telegram-send-one.py")
+    tgs_one = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tgs_one)
 
 
 # ---------------------------------------------------------------------------
@@ -1348,7 +1354,7 @@ class ScheduleTzCLI(unittest.TestCase):
 
 # Относительная дата: скрипт работает против настоящих часов.
 _TZ_AT = (datetime.now(timezone.utc) + timedelta(days=30)).astimezone(
-    tgs.ZoneInfo(_PARIS)).replace(hour=9, minute=6, second=0, microsecond=0)
+    ZoneInfo(_PARIS)).replace(hour=9, minute=6, second=0, microsecond=0)
 
 
 class ScheduleTzDryRun(unittest.TestCase):
@@ -1477,8 +1483,10 @@ class VisibleMinuteCLI(unittest.TestCase):
     """Q-69, критерии 1–5: настоящий CLI, только транспорт/окружение подменены."""
 
     NOW = datetime(2026, 9, 22, 6, 0, tzinfo=timezone.utc)
-    DRIVERS = ((tgs, tgs, ["telegram-send.py", "--to", "чат"]),
-               (tgs_one, tgs_one.tgs, ["telegram-send-one.py", "111"]))
+
+    def setUp(self):
+        self.DRIVERS = ((tgs, tgs, ["telegram-send.py", "--to", "чат"]),
+                        (tgs_one, tgs_one.tgs, ["telegram-send-one.py", "111"]))
 
     def run_cli(self, driver, value, *, send=False, exact=False, tz=None, now=None):
         mod, shared, head = driver

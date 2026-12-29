@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from functools import cache
 import importlib.util
 import io
 import sys
@@ -25,6 +26,8 @@ import types
 import unittest
 from pathlib import Path
 from unittest import mock
+
+from _isolated_test_env import isolated_telegram_env
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 
@@ -54,19 +57,37 @@ def _stub_telethon() -> None:
                         "telethon.tl.types": tl_types, "telethon.utils": utils})
 
 
-_stub_telethon()
-
-
 def _load(filename: str, name: str):
+    _stub_telethon()
     spec = importlib.util.spec_from_file_location(name, SCRIPTS / filename)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
-tgs = _load("telegram-send.py", "tginp_send")
-tgs_one = _load("telegram-send-one.py", "tginp_send_one")
-tgp = _load("telegram-pull-one.py", "tginp_pull_one")
+def _scripts():
+    return {
+        "tgs": _load("telegram-send.py", "tginp_send"),
+        "tgs_one": _load("telegram-send-one.py", "tginp_send_one"),
+        "tgp": _load("telegram-pull-one.py", "tginp_pull_one"),
+    }
+
+
+def setUpModule():
+    unittest.enterModuleContext(isolated_telegram_env())
+    for name, script in _scripts().items():
+        globals()[name] = script
+        unittest.addModuleCleanup(globals().pop, name)
+
+
+_shared_scripts = cache(_scripts)
+
+
+def __getattr__(name):
+    # Other test modules also use these script doubles through this module.
+    if name in ("tgs", "tgs_one", "tgp"):
+        return _shared_scripts()[name]
+    raise AttributeError(name)
 
 
 async def _noop_connect(client, **kw):

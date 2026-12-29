@@ -11,7 +11,15 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_telegram_inputs import tgs, tgs_one, RecordingClient
+from _isolated_test_env import isolated_telegram_env
+from test_telegram_inputs import _load, RecordingClient
+
+
+def setUpModule():
+    global tgs, tgs_one
+    unittest.enterModuleContext(isolated_telegram_env())
+    tgs = _load("telegram-send.py", "album_send")
+    tgs_one = _load("telegram-send-one.py", "album_send_one")
 
 
 class Captured(io.StringIO):
