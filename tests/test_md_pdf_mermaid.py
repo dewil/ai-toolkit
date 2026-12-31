@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -29,8 +30,8 @@ GRAPH = """flowchart TD
 FENCED = "~~~mermaid\n" + GRAPH + "\n~~~\n"
 
 
-def svg(width):
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} 100">'
+def svg(width, height=100):
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}">'
             '<text style="font-size:16px">Экземпляр</text></svg>').encode()
 
 
@@ -131,7 +132,7 @@ class Mermaid(unittest.TestCase):
         self.assertEqual(calls, [GRAPH])
         self.assertIn('<svg>', body)
 
-    def render_svg(self, drawing, *, custom_css=False):
+    def render_svg(self, drawing, *, custom_css=False, phone=False):
         def run(cmd, **kwargs):
             Path(cmd[cmd.index('-o') + 1]).write_bytes(drawing)
 
@@ -140,7 +141,7 @@ class Mermaid(unittest.TestCase):
              patch.object(pdf.shutil, 'which', return_value='/local/mmdc'), \
              patch.object(pdf.subprocess, 'run', side_effect=run), \
              contextlib.redirect_stderr(warnings):
-            image = pdf.mermaid_image(GRAPH, self.work, 1, custom_css=custom_css)
+            image = pdf.mermaid_image(GRAPH, self.work, 1, custom_css=custom_css, phone=phone)
         return image, warnings.getvalue()
 
     def test_megabyte_svg_font_check_runs_under_two_seconds(self):
@@ -182,6 +183,20 @@ class Mermaid(unittest.TestCase):
         self.assertEqual(warning, '')
         _, warning = self.render_svg(svg(200).replace(b'style="font-size:16px"', b'font-size="10"'))
         self.assertIn('Mermaid 1', warning)
+
+    def test_phone_mermaid_uses_phone_width_and_no_a4_height_cap(self):
+        for drawing, a4_warns, phone_warns in (
+            (svg(444), False, True),
+            (svg(200, 1900), True, False),
+            (svg(420), False, False),
+        ):
+            with self.subTest(drawing=drawing):
+                _, a4_warning = self.render_svg(drawing)
+                image, phone_warning = self.render_svg(drawing, phone=True)
+                self.assertEqual(bool(a4_warning), a4_warns)
+                self.assertEqual(bool(phone_warning), phone_warns)
+                self.assertIn('width: 104mm', image)
+        self.assertIn('max-height: none', pdf.PHONE_CSS)
 
     def test_installed_profile_has_priority(self):
         installed = self.work / ".AI/skills/project-ontology/mermaid-light.json"
@@ -292,6 +307,36 @@ class Mermaid(unittest.TestCase):
         self.assertEqual(self.main("# Коллекция\n\n" + FENCED), 0)
         self.assertTrue(self.output.read_bytes().startswith(b"%PDF-"))
         self.assertGreater(self.output.stat().st_size, 1000)
+
+    @unittest.skipUnless(pdf.CHROME and all(shutil.which(tool) for tool in
+                         ("mmdc", "pdfinfo", "pdftotext", "pdftoppm")),
+                         "Chrome, mmdc and Poppler required")
+    def test_native_phone_pages(self):
+        destination = self.work / "pages"
+        source = ("# First sheet\n\n" + FENCED + "\nEnd of first sheet.\n\n"
+                  "<!-- pagebreak -->\n\n## Second sheet\n\n"
+                  "| Reference |\n| --- |\n| " + "A" * 100 + " |\n\n"
+                  "1. Check the reference.\n\n```\n" + "B" * 100 + "\n```\n")
+        try:
+            self.assertEqual(self.main(source, "--phone", "--pages-dir", str(destination)), 0)
+        except SystemExit as err:
+            if "Operation not permitted" in str(err) or "No usable sandbox" in str(err):
+                self.skipTest(f"Chrome unavailable in this sandbox: {err}")
+            raise
+        info = subprocess.check_output(
+            ["pdfinfo", "-f", "1", "-l", "2", str(self.output)], text=True)
+        sizes = re.findall(r"Page\s+\d+ size:\s+([\d.]+) x ([\d.]+) pts", info)
+        self.assertEqual(len(sizes), 2)
+        for width, _ in sizes:
+            self.assertAlmostEqual(float(width), 120 / 25.4 * 72, delta=1)
+        self.assertNotEqual(sizes[0][1], sizes[1][1])
+        first, second, _ = subprocess.check_output(
+            ["pdftotext", "-layout", str(self.output), "-"], text=True).split("\f")
+        self.assertIn("End of first sheet.", first)
+        self.assertIn("Second sheet", second)
+        self.assertIn("A" * 100, "".join(second.split()))
+        self.assertIn("B" * 100, "".join(second.split()))
+        self.assertEqual(len(list(destination.glob("page-*.png"))), 2)
 
 
 if __name__ == "__main__":
