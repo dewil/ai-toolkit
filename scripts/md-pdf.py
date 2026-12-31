@@ -796,13 +796,11 @@ def mermaid_image(source: str, work: pathlib.Path, number: int,
              if re.fullmatch(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:px)?", size)]
     if phone:
         # На телефонном листе высота следует за схемой, ограничения A4 нет.
-        scale = PHONE_CONTENT_MM * 96 / 25.4 / width
-        image_width = f"{PHONE_CONTENT_MM}mm"
+        scale = min(MERMAID_MAX_UPSCALE, PHONE_CONTENT_MM * 96 / 25.4 / width)
         min_font_px = PHONE_FONT_PT * 96 / 72
     else:
         scale = min(MERMAID_MAX_UPSCALE, 176 * 96 / 25.4 / width,
                     MERMAID_HEIGHT_MM * 96 / 25.4 / height)
-        image_width = f"{width * MERMAID_MAX_UPSCALE}px"
         min_font_px = 14
     if (custom_css or not fonts or len(fonts) != len(sizes)
             or any(el.tag.rsplit("}", 1)[-1] == "foreignObject" for el in node.iter())
@@ -811,7 +809,7 @@ def mermaid_image(source: str, work: pathlib.Path, number: int,
               "они могут быть мельче основного текста", file=sys.stderr)
     data = base64.b64encode(svg).decode("ascii")
     return (f'<img class="md-mermaid" alt="Схема {number}" '
-            f'style="width: {image_width}" '
+            f'style="width: {width * MERMAID_MAX_UPSCALE}px" '
             f'src="data:image/svg+xml;base64,{data}">')
 
 

@@ -184,7 +184,7 @@ class Mermaid(unittest.TestCase):
         _, warning = self.render_svg(svg(200).replace(b'style="font-size:16px"', b'font-size="10"'))
         self.assertIn('Mermaid 1', warning)
 
-    def test_phone_mermaid_uses_phone_width_and_no_a4_height_cap(self):
+    def test_phone_mermaid_warns_by_sheet_width_and_has_no_a4_height_cap(self):
         for drawing, a4_warns, phone_warns in (
             (svg(444), False, True),
             (svg(200, 1900), True, False),
@@ -195,7 +195,9 @@ class Mermaid(unittest.TestCase):
                 image, phone_warning = self.render_svg(drawing, phone=True)
                 self.assertEqual(bool(a4_warning), a4_warns)
                 self.assertEqual(bool(phone_warning), phone_warns)
-                self.assertIn('width: 104mm', image)
+                self.assertNotIn('104mm', image)
+        image, _ = self.render_svg(svg(200), phone=True)
+        self.assertIn('width: 270.0px', image)
         self.assertIn('max-height: none', pdf.PHONE_CSS)
 
     def test_installed_profile_has_priority(self):
