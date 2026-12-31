@@ -570,6 +570,17 @@ def _quota_lock(store, root, clock, deadline):
 
 
 def _usage(store, root):
+    # Владелец может убрать или переименовать путь во время обхода. Пропуск
+    # такого пути занизил бы занятое место, поэтому считаем заново целиком.
+    for _ in range(4):
+        try:
+            return _usage_once(store, root)
+        except FileNotFoundError:
+            continue
+    return _usage_once(store, root)
+
+
+def _usage_once(store, root):
     packages, used, pending_ids = set(), 0, set()
     for name in ("tmp", "outbox"):
         directory = root / name
