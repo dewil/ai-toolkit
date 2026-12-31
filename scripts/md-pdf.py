@@ -129,6 +129,28 @@ a { color: #1a5276; text-decoration: none; }
 img { max-width: 100%; }
 """
 
+PHONE_BREAK = "<!-- pagebreak -->"
+PHONE_WIDTH_MM = 120
+PHONE_MARGIN_X_MM = 8
+PHONE_MARGIN_Y_MM = 9
+PHONE_CONTENT_MM = PHONE_WIDTH_MM - 2 * PHONE_MARGIN_X_MM
+PHONE_FONT_PT = 11
+PHONE_WARN_MM = 500
+PHONE_MAX_MM = 1000
+PHONE_CSS = f"""
+body {{
+  font-family: Arial, sans-serif; font-size: {PHONE_FONT_PT}pt;
+  line-height: 1.36; overflow-wrap: anywhere;
+}}
+section.phone-sheet {{ display: flow-root; width: {PHONE_CONTENT_MM}mm; }}
+section.phone-sheet > h2:first-child {{ margin-top: 0; }}
+h1 {{ font-size: 18pt; line-height: 1.2; }}
+h2 {{ font-size: 14pt; }}
+table {{ width: 100%; table-layout: fixed; font-size: 10.5pt; }}
+pre, code, th, td {{ overflow-wrap: anywhere; }}
+img.md-mermaid {{ max-height: none; }}
+"""
+
 # Стили --separators. Как и PHOTO_CSS, дописываются ПОСЛЕ используемого CSS.
 # Черта под заголовком секции и тонкая черта над должностью: в многостраничном
 # документе они держат ритм страницы лучше, чем одни отступы.
@@ -253,7 +275,9 @@ def closes_fence(line: str, fence: str, *, allow_any_indent: bool = False) -> bo
     ) is not None
 
 
-def strip_html_comments(md: str, *, allow_any_indent: bool = True) -> tuple[str, int]:
+def strip_html_comments(
+    md: str, *, allow_any_indent: bool = True, phone: bool = False,
+) -> tuple[str, int]:
     """Вырезает HTML-комментарии вне кода. Возвращает (текст, сколько вырезано).
 
     Автор исходника прячет в `<!-- ... -->` служебное, потому что ни один
@@ -288,6 +312,9 @@ def strip_html_comments(md: str, *, allow_any_indent: bool = True) -> tuple[str,
         if m and not in_comment:         # забор открывается только вне комментария
             fence = m.group(1)
             out.append(line)
+            continue
+        if phone and not in_comment and line.rstrip() == PHONE_BREAK:
+            out.append(PHONE_BREAK)
             continue
 
         # Inline-код прячем: `<!-- ... -->` в бэктиках - тоже пример, не заметка.
@@ -346,13 +373,13 @@ def strip_html_comments(md: str, *, allow_any_indent: bool = True) -> tuple[str,
 
 
 def md_to_html(
-    md: str, *, render_mermaid: Callable[[str], str] | None = None,
+    md: str, *, render_mermaid: Callable[[str], str] | None = None, phone: bool = False,
 ) -> tuple[str, str]:
     """Возвращает (title из первого H1 или '', html-тело).
 
     Без render_mermaid общие потребители разбирают Mermaid как код.
     """
-    md, stripped = strip_html_comments(md, allow_any_indent=False)
+    md, stripped = strip_html_comments(md, allow_any_indent=False, phone=phone)
     if stripped:
         print(f"md-pdf: вырезано HTML-комментариев: {stripped} "
               f"(в документ они не попадают)", file=sys.stderr)
@@ -501,6 +528,10 @@ def md_to_html(
             continue
         if not line:
             close()
+            continue
+        if phone and line == PHONE_BREAK:
+            close()
+            out.append(PHONE_BREAK)
             continue
         m = re.match(r"(#{1,4}) (.*)", line)
         if m:
@@ -708,7 +739,7 @@ def svg_font_sizes(node: ET.Element) -> list[str]:
 
 
 def mermaid_image(source: str, work: pathlib.Path, number: int,
-                  *, custom_css: bool) -> str:
+                  *, custom_css: bool, phone: bool = False) -> str:
     """Mermaid -> автономное SVG-изображение для HTML."""
     from toolkit_mermaid import MERMAID_MAX_UPSCALE, mermaid_print_source, mermaid_profile
 
@@ -763,16 +794,41 @@ def mermaid_image(source: str, work: pathlib.Path, number: int,
     sizes = svg_font_sizes(node)
     fonts = [float(size.removesuffix("px")) for size in sizes
              if re.fullmatch(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:px)?", size)]
-    scale = min(MERMAID_MAX_UPSCALE, 176 * 96 / 25.4 / width, MERMAID_HEIGHT_MM * 96 / 25.4 / height)
+    if phone:
+        # На телефонном листе высота следует за схемой, ограничения A4 нет.
+        scale = PHONE_CONTENT_MM * 96 / 25.4 / width
+        image_width = f"{PHONE_CONTENT_MM}mm"
+        min_font_px = PHONE_FONT_PT * 96 / 72
+    else:
+        scale = min(MERMAID_MAX_UPSCALE, 176 * 96 / 25.4 / width,
+                    MERMAID_HEIGHT_MM * 96 / 25.4 / height)
+        image_width = f"{width * MERMAID_MAX_UPSCALE}px"
+        min_font_px = 14
     if (custom_css or not fonts or len(fonts) != len(sizes)
             or any(el.tag.rsplit("}", 1)[-1] == "foreignObject" for el in node.iter())
-            or min(fonts) * scale < 14):
+            or min(fonts) * scale < min_font_px):
         print(f"warning: Mermaid {number}: проверьте размер подписей в PDF, "
               "они могут быть мельче основного текста", file=sys.stderr)
     data = base64.b64encode(svg).decode("ascii")
     return (f'<img class="md-mermaid" alt="Схема {number}" '
-            f'style="width: {width * MERMAID_MAX_UPSCALE}px" '
+            f'style="width: {image_width}" '
             f'src="data:image/svg+xml;base64,{data}">')
+
+
+def check_phone_page_count(pdf: bytes, expected: int) -> None:
+    # У Skia корень дерева страниц - незапакованный /Pages без /Parent.
+    # /Count включает все листья, даже если промежуточных узлов несколько.
+    counts = []
+    for node in re.finditer(rb"(?m)^\d+ 0 obj\s*<<\s*/Type\s*/Pages\b([^>]*)>>", pdf):
+        fields = node[1]
+        if not re.search(rb"/Parent\b", fields):
+            count = re.search(rb"/Count\s+(\d+)\b", fields)
+            if count:
+                counts.append(int(count[1]))
+    if len(counts) != 1:
+        raise RuntimeError("не удалось проверить число страниц телефонного PDF")
+    if counts[0] != expected:
+        raise RuntimeError(f"страниц {counts[0]}, ожидалось {expected}. Проверьте разрывы и верстку")
 
 
 def add_author(pdf: bytes, author: str) -> bytes:
@@ -970,8 +1026,52 @@ def _tpl(text: str) -> str:
             if text else "<span></span>")
 
 
+def fit_phone_sheets(s: socket.socket) -> None:
+    """Замерить каждый лист после загрузки и задать его физический размер."""
+    layout = _cdp(s, 2, "Runtime.evaluate", {
+        "expression": """
+            Array.from(document.querySelectorAll('section.phone-sheet'), sheet => [
+                sheet.getBoundingClientRect().height,
+                sheet.scrollWidth > sheet.clientWidth + 1,
+                Array.from(sheet.querySelectorAll('img')).some(img => !img.naturalWidth)
+            ])
+        """,
+        "returnByValue": True,
+    })
+    sheets = layout.get("result", {}).get("value")
+    if not sheets:
+        raise RuntimeError("Chrome не смог измерить телефонные листы")
+    rules = []
+    for number, (pixels, overflow, broken_image) in enumerate(sheets, 1):
+        if pixels <= 0:
+            raise RuntimeError(f"телефонный лист {number} пуст")
+        if overflow:
+            raise RuntimeError(f"содержимое листа {number} выходит за ширину {PHONE_CONTENT_MM} мм")
+        if broken_image:
+            raise RuntimeError(f"на телефонном листе {number} не загрузилось изображение")
+        # Миллиметр запаса учитывает округление Chrome при печати.
+        height = math.ceil(pixels * 25.4 / 96) + 2 * PHONE_MARGIN_Y_MM + 1
+        split_hint = f"Разделите лист строкой {PHONE_BREAK}"
+        if height > PHONE_MAX_MM:
+            raise RuntimeError(f"телефонный лист {number}: {height} мм, предел {PHONE_MAX_MM} мм. "
+                               + split_hint)
+        if height > PHONE_WARN_MM:
+            print(f"warning: телефонный лист {number} длиннее {PHONE_WARN_MM} мм "
+                  f"({height} мм). {split_hint} для удобства чтения", file=sys.stderr)
+        rules.append(f"@page phone-{number} {{ size: {PHONE_WIDTH_MM}mm {height}mm; "
+                     f"margin: {PHONE_MARGIN_Y_MM}mm {PHONE_MARGIN_X_MM}mm; }}")
+    # Разные имена страниц сами задают разрыв между соседними секциями.
+    css = "\n".join(rules)
+    result = _cdp(s, 3, "Runtime.evaluate", {
+        "expression": "document.head.appendChild(document.createElement('style')).textContent = "
+                      + json.dumps(css),
+    })
+    if "exceptionDetails" in result:
+        raise RuntimeError("Chrome не смог задать размеры телефонных листов")
+
+
 def cdp_print(chrome: str, html_path: pathlib.Path,
-              header: str = "", footer: str = "") -> bytes:
+              header: str = "", footer: str = "", *, phone: bool = False) -> bytes:
     """html -> байты PDF через headless Chrome и Page.printToPDF."""
     with tempfile.TemporaryDirectory() as profile:
         # stderr в файл, а не в PIPE: трубу никто не вычитывает во время
@@ -1042,6 +1142,8 @@ def cdp_print(chrome: str, html_path: pathlib.Path,
                 # висел бы впятеро дольше заявленного дедлайна, а проверка
                 # времени делается только между вызовами
                 s.settimeout(5.0)
+                if phone:
+                    _cdp(s, 4, "Emulation.setEmulatedMedia", {"media": "print"})
                 i = 0
                 while True:
                     # fonts.ready обязателен: на лениво загружаемом @font-face
@@ -1068,6 +1170,8 @@ def cdp_print(chrome: str, html_path: pathlib.Path,
                             f"отменена, чтобы не выдать пустой PDF за готовый")
                     i += 1
                     time.sleep(0.1)
+                if phone:
+                    fit_phone_sheets(s)
                 s.settimeout(PRINT_TIMEOUT)   # печать большого документа - минуты
                 res = _cdp(s, 1, "Page.printToPDF", print_params(header, footer))
             finally:
@@ -1087,6 +1191,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="markdown -> PDF через Chrome headless")
     ap.add_argument("src", type=pathlib.Path)
     ap.add_argument("--out", type=pathlib.Path, default=None)
+    ap.add_argument("--phone", action="store_true", help=f"листы для телефона, разрыв {PHONE_BREAK}")
     ap.add_argument("--css", type=pathlib.Path, default=None, help="заменить дефолтные стили")
     ap.add_argument("--title", default=None, help="иначе - первый H1 или имя файла")
     ap.add_argument("--author", default=None, help="автор PDF: первое непустое --author, DOC_AUTHOR, иначе " + DEFAULT_AUTHOR)
@@ -1104,6 +1209,9 @@ def main() -> int:
     ap.add_argument("--pages-dir", type=pathlib.Path,
                     help="сохранить PNG всех страниц в новый каталог (нужен pdftoppm)")
     args = ap.parse_args()
+
+    if args.phone and any(value is not None for value in (args.css, args.header, args.footer)):
+        ap.error("--phone несовместим с --css, --header и --footer")
 
     if args.pages_dir is not None:
         pdftoppm = shutil.which("pdftoppm")
@@ -1123,6 +1231,7 @@ def main() -> int:
     out = args.out or args.src.with_suffix(".pdf")
     css = args.css.read_text(encoding="utf-8") if args.css else DEFAULT_CSS
     diagram_count = 0
+    phone_options = {"phone": True} if args.phone else {}
 
     def render(source: str) -> str:
         nonlocal diagram_count
@@ -1130,12 +1239,13 @@ def main() -> int:
         with tempfile.TemporaryDirectory() as tmp:
             try:
                 return mermaid_image(source, pathlib.Path(tmp), diagram_count,
-                                     custom_css=args.css is not None)
+                                     custom_css=args.css is not None, **phone_options)
             except RuntimeError as exc:
                 raise RuntimeError(f"Mermaid {diagram_count}: {exc}") from exc
 
     try:
-        title, body = md_to_html(args.src.read_text(encoding="utf-8"), render_mermaid=render)
+        title, body = md_to_html(args.src.read_text(encoding="utf-8"),
+                                 render_mermaid=render, **phone_options)
     except RuntimeError as exc:
         sys.exit(f"md-pdf: {exc}")
     body = nb_hyphen(body)
@@ -1149,6 +1259,14 @@ def main() -> int:
         css += PHOTO_CSS.format(width=args.photo_width, height=args.photo_height)
     if args.separators:
         css += SEPARATORS_CSS
+    if args.phone:
+        sheets = body.split(PHONE_BREAK)
+        for number, sheet in enumerate(sheets, 1):
+            if not sheet.strip():
+                sys.exit(f"md-pdf: телефонный лист {number} пуст. Проверьте разрывы")
+        body = "\n".join(f'<section class="phone-sheet" style="page:phone-{number}">'
+                         f'{sheet.strip()}</section>' for number, sheet in enumerate(sheets, 1))
+        css += PHONE_CSS
     body = embed_images(body, args.src.parent)
     title = args.title or title or args.src.stem
     doc = (
@@ -1166,7 +1284,9 @@ def main() -> int:
         html_path = work / "doc.html"
         html_path.write_text(doc, encoding="utf-8")
         try:
-            data = cdp_print(CHROME, html_path, header=header, footer=footer)
+            data = cdp_print(CHROME, html_path, header=header, footer=footer, **phone_options)
+            if args.phone:
+                check_phone_page_count(data, len(sheets))
         except RuntimeError as exc:
             sys.exit(f"печать не удалась: {exc}")
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -1181,6 +1301,8 @@ def main() -> int:
                 pages = sorted(work.glob("page-*.png"))
                 if not pages:
                     sys.exit("pdftoppm не создал изображения страниц")
+                if args.phone and len(pages) != len(sheets):
+                    sys.exit(f"pdftoppm создал {len(pages)} PNG, ожидалось {len(sheets)}")
                 args.pages_dir.mkdir(parents=True)
                 for page in pages:
                     shutil.move(page, args.pages_dir / page.name)
