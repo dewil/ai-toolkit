@@ -30,7 +30,7 @@ GFM-таблицы. Контракт строгий: КАЖДАЯ строка �
 Содержимое `code` выводится буквально: разметка внутри него не разбирается.
 Забор допускает до трех пробелов отступа; закрывающий - того же символа,
 не короче открывающего, без текста после него. Незакрытый блок идет до конца
-файла. Язык после открывающего забора принимается, но не меняет разметку.
+файла. В PDF блоки mermaid рисует локальный Mermaid CLI.
 Вложенные списки, выравнивание колонок (:--:), жесткий перенос (два пробела в
 конце строки) и таблицы без ведущего "|" не поддерживаются - при необходимости
 дорабатывать конвертер, не менять формат исходника.
@@ -41,6 +41,7 @@ import base64
 import datetime
 import html
 import json
+import math
 import os
 import pathlib
 import re
@@ -51,6 +52,8 @@ import sys
 import tempfile
 import time
 import urllib.request
+import xml.etree.ElementTree as ET
+from collections.abc import Callable
 
 DEFAULT_AUTHOR = "dwl"
 
@@ -342,8 +345,13 @@ def strip_html_comments(md: str, *, allow_any_indent: bool = True) -> tuple[str,
     return "\n".join(out), total
 
 
-def md_to_html(md: str) -> tuple[str, str]:
-    """Возвращает (title из первого H1 или '', html-тело)."""
+def md_to_html(
+    md: str, *, render_mermaid: Callable[[str], str] | None = None,
+) -> tuple[str, str]:
+    """Возвращает (title из первого H1 или '', html-тело).
+
+    Без render_mermaid общие потребители разбирают Mermaid как код.
+    """
     md, stripped = strip_html_comments(md, allow_any_indent=False)
     if stripped:
         print(f"md-pdf: вырезано HTML-комментариев: {stripped} "
@@ -358,7 +366,8 @@ def md_to_html(md: str) -> tuple[str, str]:
 
     title = ""
     out: list[str] = []
-    mode = ""  # "", "ul", "ol", "quote", "pre", "table", "p"
+    mode = ""  # "", "ul", "ol", "quote", "pre", "mermaid", "table", "p"
+    diagram: list[str] = []
     fence = ""  # открывающий забор целиком: символ и длина
     tbl: list[str] = []   # сырые строки таблицы - до валидации
     para: list[str] = []  # сырые строки абзаца - до склейки
@@ -464,6 +473,14 @@ def md_to_html(md: str) -> tuple[str, str]:
 
     for raw in lines:
         line = raw.rstrip()
+        if mode == "mermaid":
+            if closes_fence(raw, fence):
+                out.append(render_mermaid("\n".join(diagram)))
+                diagram.clear()
+                mode = ""
+            else:
+                diagram.append(raw)
+            continue
         if mode == "pre":
             if closes_fence(raw, fence):
                 out.append("</code></pre>")
@@ -475,8 +492,11 @@ def md_to_html(md: str) -> tuple[str, str]:
         if m:
             close()
             fence = m.group(1)
-            out.append("<pre><code>")
-            mode = "pre"
+            if render_mermaid and raw[m.end():].strip().lower() == "mermaid":
+                mode = "mermaid"
+            else:
+                out.append("<pre><code>")
+                mode = "pre"
             continue
         if not line:
             close()
@@ -533,6 +553,8 @@ def md_to_html(md: str) -> tuple[str, str]:
                 close()
                 mode = "p"
             para.append(line.strip())
+    if mode == "mermaid":
+        raise RuntimeError("незакрытый блок Mermaid")
     close()
     return title, "\n".join(out)
 
@@ -635,6 +657,87 @@ def embed_images(body: str, base: pathlib.Path) -> str:
         return m.group(0).replace(src, f"data:image/{ext};base64,{b64}")
 
     return re.sub(r'<img[^>]+src="([^"]+)"', repl, body)
+
+
+# Полезная ширина штатного A4 - 176 мм. Высота ограничена полями,
+# чтобы даже высокая схема целиком помещалась на одной странице.
+MERMAID_HEIGHT_MM = 255
+MERMAID_CSS = f"""
+img.md-mermaid {{
+  display: block; clear: both; width: 100%; height: auto;
+  max-height: {MERMAID_HEIGHT_MM}mm; object-fit: contain;
+  break-inside: avoid; margin: 2mm 0;
+}}
+"""
+
+
+def mermaid_image(source: str, work: pathlib.Path, number: int,
+                  *, custom_css: bool) -> str:
+    """Mermaid -> автономное SVG-изображение для HTML."""
+    from toolkit_mermaid import mermaid_print_source, mermaid_profile
+
+    mmdc = shutil.which("mmdc")
+    if not mmdc:
+        raise RuntimeError("не найден mmdc. Установите Mermaid CLI и добавьте его в PATH")
+    root = pathlib.Path(os.environ.get("AI_TOOLKIT_PROJECT_ROOT")
+                        or pathlib.Path(__file__).resolve().parents[1])
+    config = mermaid_profile(root, light=True)
+    if not config.is_file():
+        raise RuntimeError(f"не найден светлый профиль Mermaid: {config}")
+
+    diagram = work / f"mermaid-{number}.mmd"
+    image = diagram.with_suffix(".svg")
+    puppeteer = work / "puppeteer.json"
+    puppeteer.write_text(json.dumps({
+        "executablePath": str(pathlib.Path(CHROME).absolute()),
+        "userDataDir": str(work / "mermaid-chrome"),
+        # Локальная страница CLI открывается с диска; HTTP(S) направлен
+        # на недоступный локальный прокси, в том числе для IP-адресов.
+        "args": ["--disable-background-networking", "--disable-quic",
+                 "--proxy-server=http://127.0.0.1:9", "--proxy-bypass-list=<-loopback>"],
+    }), encoding="utf-8")
+    diagram.write_text(mermaid_print_source(source), encoding="utf-8")
+    try:
+        # CLI может включить в диагностику исходный текст схемы.
+        subprocess.run(
+            [str(pathlib.Path(mmdc).absolute()), "-i", str(diagram), "-o", str(image),
+             "-c", str(config.absolute()),
+             "-p", str(puppeteer), "-b", "transparent"],
+            check=True, capture_output=True, timeout=60, cwd=work,
+        )
+        svg = image.read_bytes()
+        node = ET.fromstring(svg)
+        _, _, width, height = map(float, node.attrib["viewBox"].split())
+        if (node.tag != "{http://www.w3.org/2000/svg}svg"
+                or node.get("aria-roledescription") == "error"
+                or not all(math.isfinite(x) and x > 0 for x in (width, height))
+                or not any(el.tag.rsplit("}", 1)[-1] in ("text", "foreignObject")
+                           and "".join(el.itertext()).strip() for el in node.iter())):
+            raise ValueError("нет непустой SVG-схемы с подписями")
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"mmdc завершился с кодом {exc.returncode}. "
+                           "Проверьте синтаксис схемы и запуск Chrome") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("mmdc не завершил отрисовку за 60 с") from exc
+    except (OSError, ET.ParseError, KeyError, ValueError) as exc:
+        raise RuntimeError("mmdc не создал пригодную SVG-схему с подписями") from exc
+
+    # Оценка для штатной страницы. Для чужого CSS и диаграмм с HTML-подписями
+    # итоговый размер зависит от верстки, поэтому предупреждаем явно.
+    # Правила подсказок и шкалы Ганта есть в каждом SVG, даже если их нет в схеме.
+    unused = rb"mermaidTooltip" if b'class="grid"' in svg else rb"mermaidTooltip|\.grid"
+    visible = re.sub(rb"[^{}]*(?:" + unused + rb")[^{}]*\{[^{}]*\}", b"", svg)
+    sizes = re.findall(rb'font-size[:=]["\s]*([^"\s;}]+)', visible)
+    sizes = [size.removesuffix(b"!important") for size in sizes]
+    fonts = [float(size[:-2]) for size in sizes if re.fullmatch(rb"[0-9]+(?:\.[0-9]+)?px", size)]
+    scale = min(176 * 96 / 25.4 / width, MERMAID_HEIGHT_MM * 96 / 25.4 / height)
+    if (custom_css or not fonts or len(fonts) != len(sizes) or b"<foreignObject" in svg
+            or min(fonts) * scale < 14):
+        print(f"warning: Mermaid {number}: проверьте размер подписей в PDF, "
+              "они могут быть мельче основного текста", file=sys.stderr)
+    data = base64.b64encode(svg).decode("ascii")
+    return (f'<img class="md-mermaid" alt="Схема {number}" '
+            f'src="data:image/svg+xml;base64,{data}">')
 
 
 def add_author(pdf: bytes, author: str) -> bytes:
@@ -963,8 +1066,16 @@ def main() -> int:
     ap.add_argument("--header", default=None, help="верхний колонтитул, те же плейсхолдеры")
     ap.add_argument("--separators", action="store_true",
                     help="горизонтальные разделители: черта под H2 и тонкая черта над H4")
+    ap.add_argument("--pages-dir", type=pathlib.Path,
+                    help="сохранить PNG всех страниц в новый каталог (нужен pdftoppm)")
     args = ap.parse_args()
 
+    if args.pages_dir is not None:
+        pdftoppm = shutil.which("pdftoppm")
+        if not pdftoppm:
+            sys.exit("не найден pdftoppm (Poppler), необходимый для --pages-dir")
+        if args.pages_dir.exists():
+            sys.exit(f"каталог страниц уже существует: {args.pages_dir}")
     if not args.src.exists():
         sys.exit(f"нет исходника: {args.src}")
     if not CHROME or not pathlib.Path(CHROME).exists():
@@ -976,8 +1087,25 @@ def main() -> int:
 
     out = args.out or args.src.with_suffix(".pdf")
     css = args.css.read_text(encoding="utf-8") if args.css else DEFAULT_CSS
-    title, body = md_to_html(args.src.read_text(encoding="utf-8"))
+    diagram_count = 0
+
+    def render(source: str) -> str:
+        nonlocal diagram_count
+        diagram_count += 1
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                return mermaid_image(source, pathlib.Path(tmp), diagram_count,
+                                     custom_css=args.css is not None)
+            except RuntimeError as exc:
+                raise RuntimeError(f"Mermaid {diagram_count}: {exc}") from exc
+
+    try:
+        title, body = md_to_html(args.src.read_text(encoding="utf-8"), render_mermaid=render)
+    except RuntimeError as exc:
+        sys.exit(f"md-pdf: {exc}")
     body = nb_hyphen(body)
+    if diagram_count:
+        css += MERMAID_CSS
     if args.photo:
         photo_path = resolve_photo(args.photo, args.src.parent)
         # абсолютный src без эскейпа: embed_images ищет src="([^"]+)" буквально
@@ -999,18 +1127,31 @@ def main() -> int:
     header = expand_placeholders(args.header, today) if args.header else ""
 
     with tempfile.TemporaryDirectory() as tmp:
-        html_path = pathlib.Path(tmp) / "doc.html"
+        work = pathlib.Path(tmp)
+        html_path = work / "doc.html"
         html_path.write_text(doc, encoding="utf-8")
         try:
             data = cdp_print(CHROME, html_path, header=header, footer=footer)
         except RuntimeError as exc:
-            # остальной скрипт сообщает об ошибках человеческой строкой,
-            # трейсбек из печати выбивался бы из этого стиля
             sys.exit(f"печать не удалась: {exc}")
         out.parent.mkdir(parents=True, exist_ok=True)
         author = args.author or os.environ.get("DOC_AUTHOR") or DEFAULT_AUTHOR
         data = add_author(data, author)
         out.write_bytes(data)
+
+        if args.pages_dir is not None:
+            try:
+                subprocess.run([pdftoppm, "-r", "120", "-png", str(out), str(work / "page")],
+                               check=True)
+                pages = sorted(work.glob("page-*.png"))
+                if not pages:
+                    sys.exit("pdftoppm не создал изображения страниц")
+                args.pages_dir.mkdir(parents=True)
+                for page in pages:
+                    shutil.move(page, args.pages_dir / page.name)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                sys.exit(f"PNG страниц не созданы: {exc}")
+            print(f"PNG: {args.pages_dir} ({len(pages)} стр.)")
 
     print(f"ok: {out} ({out.stat().st_size // 1024} KB)")
     return 0
