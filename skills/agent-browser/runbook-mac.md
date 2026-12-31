@@ -333,24 +333,35 @@ python3 scripts/chrome-cookies.py restore --port 9222 --in ~/.config/browser-ses
 
 ## Шаг 7. Сторож простоя (по желанию)
 
-Страховка на случай, если агент забудет погасить браузер: гасит Chrome, когда к порту 9222 никто не подключен.
+Страховка на случай, если агент забудет погасить браузер: гасит Chrome, если к порту 9222 давно не обращались.
 
 ```bash
 cat > "$HOME/bin/chrome-idle-guard" <<'EOF'
 #!/bin/bash
-# Гасит агентский Chrome, если два прогона подряд не было активных CDP-соединений.
+# Гасит агентский Chrome, если к порту CDP не обращались дольше IDLE_MAX секунд.
+# Запуск раз в 20 секунд: короткое обращение видно и после закрытия, система
+# держит его в TIME_WAIT (macOS около 30 секунд, Linux 60).
 PORT=9222
-STATE="/tmp/chrome-idle-guard.state"
-pgrep -f -- "--remote-debugging-port=$PORT" >/dev/null 2>&1 || { rm -f "$STATE"; exit 0; }
-if lsof -nP -iTCP:$PORT -sTCP:ESTABLISHED >/dev/null 2>&1; then
-  rm -f "$STATE"; exit 0
+IDLE_MAX="${GUARD_IDLE_MAX:-3600}"
+GAP_MAX=300     # сторож сам не работал дольше - машина спала, отсчет заново
+DIR="$HOME/Library/Caches/chrome-idle-guard"
+mkdir -p "$DIR" && chmod 700 "$DIR" || exit 0
+[ "$(wc -c 2>/dev/null < "$DIR/log" || echo 0)" -le 100000 ] || : > "$DIR/log"
+exec >> "$DIR/log" 2>&1
+SEEN="$DIR/seen"; TICK="$DIR/tick"
+num() { local v; v=$(cat "$1" 2>/dev/null); case "$v" in ''|*[!0-9]*) echo 0;; *) echo "$v";; esac; }
+pgrep -f -- "--remote-debugging-port=$PORT" >/dev/null 2>&1 || { rm -f "$SEEN" "$TICK"; exit 0; }
+now=$(date +%s); seen=$(num "$SEEN"); tick=$(num "$TICK"); echo "$now" > "$TICK"
+# Список соединений недоступен - не знаем, поэтому не гасим и считаем заново.
+CONNS=$(netstat -anp tcp) && [ -n "$CONNS" ] || { echo "$now" > "$SEEN"; exit 0; }
+if [ "$seen" -eq 0 ] || [ $((now - tick)) -gt "$GAP_MAX" ] || 
+   printf '%s\n' "$CONNS" | grep -E "[.:]$PORT[[:space:]]" | grep -qv LISTEN; then
+  echo "$now" > "$SEEN"; exit 0
 fi
-if [ -f "$STATE" ]; then
-  "$HOME/bin/chrome-ctl" stop >/dev/null 2>&1
-  rm -f "$STATE"
-else
-  touch "$STATE"
-fi
+[ $((now - seen)) -ge "$IDLE_MAX" ] || exit 0
+echo "$(date '+%F %T') простой $((now - seen)) с, гашу"
+# Остановка не удалась - отсчет сохраняем, следующий запуск повторит.
+"$HOME/bin/chrome-ctl" stop && rm -f "$SEEN" "$TICK"
 EOF
 chmod +x "$HOME/bin/chrome-idle-guard"
 
@@ -362,7 +373,7 @@ cat > "$HOME/Library/LaunchAgents/local.chrome-idle-guard.plist" <<EOF
   <key>Label</key><string>local.chrome-idle-guard</string>
   <key>ProgramArguments</key>
   <array><string>$HOME/bin/chrome-idle-guard</string></array>
-  <key>StartInterval</key><integer>600</integer>
+  <key>StartInterval</key><integer>20</integer>
   <key>RunAtLoad</key><false/>
 </dict>
 </plist>
@@ -372,9 +383,9 @@ launchctl unload "$HOME/Library/LaunchAgents/local.chrome-idle-guard.plist" 2>/d
 launchctl load  "$HOME/Library/LaunchAgents/local.chrome-idle-guard.plist"
 ```
 
-Порог получается 10-20 минут простоя (два прогона по 600 секунд).
+Порог - час без обращений, меняется строкой `IDLE_MAX`. Причина остановки пишется в `~/Library/Caches/chrome-idle-guard/log`.
 
-**Сторож опциональный, и не зря.** "Занятость" он определяет по наличию TCP-соединения к CDP в момент опроса - а это не то же самое, что "работа идет". Клиент, открывающий соединение только на время вызова, пауза на размышление агента, ожидание, пока владелец пройдет 2FA в GUI-окне, - для сторожа выглядят простоем, и через 10-20 минут он выполнит `stop`. Ставить его стоит, если браузер регулярно забывают гасить; там, где важны длинные ручные сессии, лучше не ставить или поднять `StartInterval`.
+**Сторож опциональный.** Обращением он считает любое соединение с CDP, в том числе короткое. Пока владелец проходит вход в окне сам, обращений нет: если это может занять больше часа, подними порог.
 
 ## Проверка после установки
 
