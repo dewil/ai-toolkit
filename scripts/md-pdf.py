@@ -492,7 +492,8 @@ def md_to_html(
         if m:
             close()
             fence = m.group(1)
-            if render_mermaid and raw[m.end():].strip().lower() == "mermaid":
+            language = raw[m.end():].split(maxsplit=1)
+            if render_mermaid and language and language[0].lower() == "mermaid":
                 mode = "mermaid"
             else:
                 out.append("<pre><code>")
@@ -664,17 +665,52 @@ def embed_images(body: str, base: pathlib.Path) -> str:
 MERMAID_HEIGHT_MM = 255
 MERMAID_CSS = f"""
 img.md-mermaid {{
-  display: block; clear: both; width: 100%; height: auto;
+  display: block; clear: both; max-width: 100%; height: auto;
   max-height: {MERMAID_HEIGHT_MM}mm; object-fit: contain;
-  break-inside: avoid; margin: 2mm 0;
+  break-inside: avoid; margin: 2mm auto;
 }}
 """
+
+
+def svg_font_sizes(node: ET.Element) -> list[str]:
+    """Оценка по атрибутам SVG и правилам CSS, без вычисления каскада."""
+    classes = {name for el in node.iter() for name in el.get("class", "").split()}
+    sizes = []
+
+    def declarations(css):
+        for declaration in css.split(";"):
+            name, sep, value = declaration.partition(":")
+            if sep and name.strip().lower() == "font-size":
+                sizes.append(value.lower().split("!", 1)[0].strip())
+
+    for el in node.iter():
+        if "font-size" in el.attrib:
+            sizes.append(el.attrib["font-size"].strip())
+        if "style" in el.attrib:
+            declarations(el.attrib["style"])
+        if el.tag.rsplit("}", 1)[-1] == "style":
+            selectors = ""
+            # Каждая итерация начинается у очередной скобки и доходит до
+            # следующей скобки или конца CSS, включая незакрытый фрагмент.
+            css = re.sub(r"/\*.*?\*/", "", el.text or "", flags=re.S)
+            for rule in re.finditer(r"([^{}]*)([{}]|$)", css):
+                if rule[2] == "{":
+                    selectors = rule[1]
+                elif rule[2] == "}" and selectors:
+                    # Отбрасываем правило, только если все простые селекторы
+                    # требуют класс, которого нет в SVG. Сложные сохраняем.
+                    if not (re.fullmatch(r"[\w\s#.*,>+~-]+", selectors)
+                            and all(set(re.findall(r"\.([\w-]+)", selector)) - classes
+                                    for selector in selectors.split(","))):
+                        declarations(rule[1])
+                    selectors = ""
+    return sizes
 
 
 def mermaid_image(source: str, work: pathlib.Path, number: int,
                   *, custom_css: bool) -> str:
     """Mermaid -> автономное SVG-изображение для HTML."""
-    from toolkit_mermaid import mermaid_print_source, mermaid_profile
+    from toolkit_mermaid import MERMAID_MAX_UPSCALE, mermaid_print_source, mermaid_profile
 
     mmdc = shutil.which("mmdc")
     if not mmdc:
@@ -724,19 +760,18 @@ def mermaid_image(source: str, work: pathlib.Path, number: int,
 
     # Оценка для штатной страницы. Для чужого CSS и диаграмм с HTML-подписями
     # итоговый размер зависит от верстки, поэтому предупреждаем явно.
-    # Правила подсказок и шкалы Ганта есть в каждом SVG, даже если их нет в схеме.
-    unused = rb"mermaidTooltip" if b'class="grid"' in svg else rb"mermaidTooltip|\.grid"
-    visible = re.sub(rb"[^{}]*(?:" + unused + rb")[^{}]*\{[^{}]*\}", b"", svg)
-    sizes = re.findall(rb'font-size[:=]["\s]*([^"\s;}]+)', visible)
-    sizes = [size.removesuffix(b"!important") for size in sizes]
-    fonts = [float(size[:-2]) for size in sizes if re.fullmatch(rb"[0-9]+(?:\.[0-9]+)?px", size)]
-    scale = min(176 * 96 / 25.4 / width, MERMAID_HEIGHT_MM * 96 / 25.4 / height)
-    if (custom_css or not fonts or len(fonts) != len(sizes) or b"<foreignObject" in svg
+    sizes = svg_font_sizes(node)
+    fonts = [float(size.removesuffix("px")) for size in sizes
+             if re.fullmatch(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:px)?", size)]
+    scale = min(MERMAID_MAX_UPSCALE, 176 * 96 / 25.4 / width, MERMAID_HEIGHT_MM * 96 / 25.4 / height)
+    if (custom_css or not fonts or len(fonts) != len(sizes)
+            or any(el.tag.rsplit("}", 1)[-1] == "foreignObject" for el in node.iter())
             or min(fonts) * scale < 14):
         print(f"warning: Mermaid {number}: проверьте размер подписей в PDF, "
               "они могут быть мельче основного текста", file=sys.stderr)
     data = base64.b64encode(svg).decode("ascii")
     return (f'<img class="md-mermaid" alt="Схема {number}" '
+            f'style="width: {width * MERMAID_MAX_UPSCALE}px" '
             f'src="data:image/svg+xml;base64,{data}">')
 
 

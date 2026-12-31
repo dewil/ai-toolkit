@@ -5,6 +5,10 @@
   "securityLevel": "strict",
   "suppressErrorRendering": true,
   "htmlLabels": false,
+  "secure": [
+    "secure", "securityLevel", "startOnLoad", "maxTextSize", "suppressErrorRendering", "maxEdges",
+    "theme", "themeVariables", "themeCSS", "look", "fontFamily", "htmlLabels"
+  ],
   "themeVariables": {
     "darkMode": false,
     "background": "#ffffff",
