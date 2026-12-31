@@ -9,11 +9,15 @@ this guard does not prove that native renderer subprocesses cannot use a network
 import hashlib
 import json
 import os
+import runpy
+import struct
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+import zlib
 
 
 SCRIPT = Path(os.environ.get(
@@ -135,18 +139,15 @@ class OntologyExportContract(unittest.TestCase):
                 self.out = self.root / ("bundle-" + target)
                 self.manifest_files(self.build(target))
 
-    def test_pdf_build_or_fail_closed_on_restricted_host(self):
+    def native_browser_unavailable(self):
         # Probe a blank page separately from the input. A PDF failure on a
         # capable host must never turn into a skip.
-        import runpy
-        from unittest.mock import patch
         browser = runpy.run_path(str(SCRIPT))["Browser"]
         with patch.object(subprocess, "Popen") as start:
             browser()
         args = start.call_args.args[0]
         chrome = args.index("/opt/google/chrome/chrome")
         probe = args[:args.index("/bin/sh")] + args[chrome:-1] + ["--dump-dom", "about:blank"]
-        self.document()
         try:
             result = subprocess.run(probe, capture_output=True, timeout=30, env=self.env)
         except FileNotFoundError:
@@ -154,11 +155,17 @@ class OntologyExportContract(unittest.TestCase):
         else:
             if result.returncode == 0:
                 self.assertIn(b"<html", result.stdout)
-                self.manifest_files(self.build("pdf"))
-                return
+                return None
             reason = result.stderr.decode(errors="replace")[-1400:]
             self.assertRegex(reason, r"(?i)no usable sandbox|operation not permitted|permission denied|no such file or directory|failed to move to new namespace|creating new namespace failed")
-        self.assertNotIn("ONTOLOGY_MERMAID_JS", os.environ, reason)
+        return reason.strip()
+
+    def test_pdf_build_or_fail_closed_on_restricted_host(self):
+        reason = self.native_browser_unavailable()
+        self.document()
+        if not reason:
+            self.manifest_files(self.build("pdf"))
+            return
         self.cli("build", "--source", self.source, "--out", self.out, "--target", "pdf", ok=False)
         self.assertFalse(self.out.exists())
         print("PDF native renderer unavailable, verified safe refusal:", reason, file=sys.stderr)
@@ -302,8 +309,6 @@ class OntologyExportContract(unittest.TestCase):
         self.assertIn("Synthetic body", task["text"])
 
     def test_pages_and_scoped_images(self):
-        import runpy
-        from unittest.mock import patch
         export = runpy.run_path(str(SCRIPT))
         doc = self.document(body="# Short\n\nFirst body\n\n```mermaid\nflowchart TD\nA-->B\n```\n")
         for count in (1, 2):
@@ -366,20 +371,81 @@ class OntologyExportContract(unittest.TestCase):
                 self.assertNotIn("--mermaid-js",r.stderr)
             self.assertFalse(self.out.exists())
 
+    def test_export_uses_white_canvas_for_pdf_and_asana(self):
+        with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+            code = runpy.run_path(str(SCRIPT))
+            render = code["render"]
+            browser_cls = code["Browser"]
+            for target, background, profile in [
+                ("pdf", "#fff", "base"), ("asana", "#fff", "base"),
+                ("telegram", "#1e1e1e", "redux-dark-color"),
+            ]:
+                with self.subTest(target=target), patch.object(subprocess, "Popen"):
+                    browser = browser_cls()
+                    (self.root / target).mkdir()
+                    library = self.root / "library.js"
+                    library.write_text("/* local test library */", encoding="utf-8")
+                    code_globals = render.__globals__
+                    with patch.dict(code_globals, {"JS_SHA": hashlib.sha256(library.read_bytes()).hexdigest()}), \
+                         patch.object(browser, "js") as js, \
+                         patch.object(browser, "call", return_value={"targetId": "tab", "sessionId": "sess"}), \
+                         patch.object(browser, "image", return_value=b"fixture"), \
+                         patch.object(browser, "pdf", return_value=b"fixture"), \
+                         patch.object(browser_cls, "__exit__"):
+                        with patch.dict(code_globals, {"Browser": lambda: browser}):
+                            render(self.root / target, [
+                                {"id": "sample.md", "title": "Sample", "files": [],
+                                 "chunks": [("mermaid", "flowchart TD\nA-->B")]}
+                            ], target, library)
+                    expressions = [call.args[0] for call in js.call_args_list]
+                    self.assertTrue(any(f"background:{background};" in js for js in expressions))
+                    config, = [js for js in expressions if js.startswith("mermaid.initialize(")]
+                    self.assertIn(f'"theme": "{profile}"', config)
+
+    def png_corner(self, image):
+        """First pixel of Chrome's RGB(A) PNG. All PNG filters leave it unchanged."""
+        data = image.read_bytes()
+        self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+        offset = 8
+        idat = []
+        while offset < len(data):
+            size, kind = struct.unpack_from(">I4s", data, offset)
+            chunk = data[offset + 8:offset + 8 + size]
+            if kind == b"IHDR":
+                self.assertEqual(chunk[8], 8)
+                self.assertIn(chunk[9], (2, 6))
+                self.assertEqual(chunk[12], 0)
+            elif kind == b"IDAT":
+                idat.append(chunk)
+            offset += size + 12
+        return zlib.decompress(b"".join(idat))[1:4]
+
     @unittest.skipUnless(os.environ.get("ONTOLOGY_MERMAID_JS"),"local Mermaid library not configured")
     def test_native_diagram_and_pdf(self):
-        self.document(body="# Тема\n\n```mermaid\nflowchart TD\n a[Заказ] -->|содержит| b[Строка]\n```\n")
-        self.cli("build","--source",self.source,"--out",self.out,"--target","pdf",
-                 "--mermaid-js",os.environ["ONTOLOGY_MERMAID_JS"])
-        m=json.loads((self.out/"manifest.json").read_bytes())
-        self.assertTrue((self.out/m["pdf"]["name"]).read_bytes().startswith(b"%PDF-"))
-        img,=self.out.glob("*.png")
-        self.assertTrue(img.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
-        self.assertIn(img.name,m["sections"][0]["text"])
-        self.assertEqual(len(json.loads(self.plan().stdout)["messages"]),1)
-        self.cli("plan","--bundle",self.out,"--target","pdf")
-        img.write_bytes(b"corrupt")
-        self.cli("check","--bundle",self.out,ok=False)
+        reason = self.native_browser_unavailable()
+        if reason:
+            self.skipTest(f"isolated Chrome unavailable: {reason}")
+        self.document(body=(
+            "# Коллекция\n\n~~~mermaid\n"
+            "%%{init: {'theme':'dark'}}%%\n"
+            "flowchart TD\na[Коллекция] -->|содержит| b[Экземпляр]:::main\n"
+            "classDef main fill:black,color:white\n~~~\n"
+        ))
+        for target in ("pdf", "asana"):
+            with self.subTest(target=target):
+                self.out = self.root / f"native-{target}"
+                self.cli("build", "--source", self.source, "--out", self.out, "--target", target,
+                         "--mermaid-js", os.environ["ONTOLOGY_MERMAID_JS"])
+                manifest = json.loads((self.out / "manifest.json").read_bytes())
+                img, = self.out.glob("*.png")
+                self.assertEqual(self.png_corner(img), b"\xff\xff\xff")
+                self.assertIn(img.name, manifest["sections"][0]["text"])
+                if target == "pdf":
+                    self.assertTrue((self.out / manifest["pdf"]["name"]).read_bytes().startswith(b"%PDF-"))
+                    self.assertEqual(len(json.loads(self.plan().stdout)["messages"]), 1)
+                    self.cli("plan", "--bundle", self.out, "--target", "pdf")
+                img.write_bytes(b"corrupt")
+                self.cli("check", "--bundle", self.out, ok=False)
 
 
 

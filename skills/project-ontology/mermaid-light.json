@@ -1,0 +1,51 @@
+{
+  "theme": "base",
+  "look": "classic",
+  "layout": "dagre",
+  "securityLevel": "strict",
+  "suppressErrorRendering": true,
+  "htmlLabels": false,
+  "themeVariables": {
+    "darkMode": false,
+    "background": "#ffffff",
+    "fontFamily": "Arial, sans-serif",
+    "fontSize": "16px",
+    "textColor": "#1b1b1b",
+    "primaryColor": "#e3f3e6",
+    "primaryBorderColor": "#3d8b4f",
+    "primaryTextColor": "#1b1b1b",
+    "secondaryColor": "#ffe3bd",
+    "secondaryBorderColor": "#b85708",
+    "secondaryTextColor": "#1b1b1b",
+    "tertiaryColor": "#efe3f8",
+    "tertiaryBorderColor": "#7b3fa6",
+    "tertiaryTextColor": "#1b1b1b",
+    "lineColor": "#555555",
+    "edgeLabelBackground": "#ffffff",
+    "clusterBkg": "#f8faf8",
+    "clusterBorder": "#626b64",
+    "noteBkgColor": "#fff5cc",
+    "noteTextColor": "#1b1b1b",
+    "noteBorderColor": "#8a7d3a",
+    "todayLineColor": "#555555"
+  },
+  "flowchart": {
+    "curve": "basis",
+    "nodeSpacing": 45,
+    "rankSpacing": 55,
+    "padding": 12
+  },
+  "sequence": {
+    "mirrorActors": true
+  },
+  "gantt": {
+    "barHeight": 26,
+    "barGap": 7,
+    "fontSize": 14,
+    "sectionFontSize": 15,
+    "leftPadding": 170,
+    "gridLineStartPadding": 45,
+    "topAxis": true
+  },
+  "themeCSS": ".edgeLabel rect{opacity:1!important}\ng.node.base :is(rect,circle,ellipse,polygon,path){fill:#e3f3e6;stroke:#3d8b4f}\ng.node.main :is(rect,circle,ellipse,polygon,path){fill:#ffe3bd;stroke:#b85708;stroke-width:4px}\ng.node.extra :is(rect,circle,ellipse,polygon,path){fill:#efe3f8;stroke:#7b3fa6;stroke-width:2px;stroke-dasharray:6 4}\n.section{opacity:.26!important}.section0{fill:#8f7fd6!important}.section1{fill:#3fa7a0!important}.section2{fill:#b09a5a!important}.section3{fill:#7f93ad!important}\nrect.task[transform-origin]{fill:#e9eaec!important;stroke:#62666b!important}\nrect.task[transform-origin][class*=active]{fill:#dcecff!important;stroke:#205da8!important}\nrect.task[transform-origin][id^=wait],rect.task[transform-origin][id*=\"-wait\"]{fill:#ffe3bd!important;stroke:#b85708!important}\nrect.task[transform-origin][class*=crit],rect.task[transform-origin][class*=Crit]{fill:#fbdedb!important;stroke:#ab3029!important}\nrect.task[transform-origin][class*=done]{fill:#e3f3e6!important;stroke:#3d8b4f!important}\nrect.task[transform-origin][class*=doneCrit]{stroke:#ab3029!important;stroke-width:3px!important}\n.taskText,.taskTextOutsideLeft,.taskTextOutsideRight,.sectionTitle,.titleText{fill:#1b1b1b!important} .grid text{font-size:12px!important;fill:#1b1b1b!important}\n.today{stroke:#555!important}"
+}

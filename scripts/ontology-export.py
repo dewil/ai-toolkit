@@ -42,12 +42,9 @@ def regular(path):
     return path.read_bytes()
 
 
-def style():
-    folder = Path('skills/project-ontology/mermaid.json')
-    source = ROOT/'.AI'/folder
-    if not source.exists():
-        source = ROOT/folder
-    return json.loads(regular(source))
+def style(*, light):
+    from toolkit_mermaid import mermaid_profile
+    return json.loads(regular(mermaid_profile(ROOT,light=light)))
 
 
 class Browser:
@@ -113,23 +110,32 @@ class Browser:
         require('exceptionDetails' not in r,'diagram syntax or browser rendering error')
         return r['result'].get('value')
 
-    def start(self, library):
+    def start(self, library, *, light):
+        self.light=light
         tab=self.call('Target.createTarget',url='about:blank')['targetId']
         self.sid=self.call('Target.attachToTarget',targetId=tab,flatten=True)['sessionId']
         self.call('Emulation.setDeviceMetricsOverride',width=1550,height=1000,deviceScaleFactor=1,mobile=False)
         self.js("""const csp=document.createElement('meta');csp.httpEquiv='Content-Security-Policy';
           csp.content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:";
-          document.head.append(csp);document.body.style.cssText='background:#1e1e1e;color:white;margin:0';true""")
+          document.head.append(csp);true""")
+        css='background:#fff;color:#1b1b1b;margin:0' if light else 'background:#1e1e1e;color:white;margin:0'
+        self.js('document.body.style.cssText='+json.dumps(css)+';true')
         if library:
             raw=regular(library)
             require(sha(raw)==JS_SHA,'use the verified Mermaid 12.4.1 distribution')
             self.js(raw.decode()+'\n;true')
-            cfg=style()
+            cfg=style(light=light)
             cfg.update(startOnLoad=False,securityLevel='strict')
             cfg['flowchart']['useMaxWidth']=False
             self.js('mermaid.initialize('+json.dumps(cfg)+');true')
 
     def image(self, src, index):
+        if self.light:
+            from toolkit_mermaid import mermaid_print_source
+            try:
+                src=mermaid_print_source(src)
+            except RuntimeError as err:
+                raise Invalid(str(err)) from err
         dims=self.js("""(async()=>{document.body.replaceChildren();
           const {svg}=await mermaid.render("diagram"+%d,%s);
           document.body.innerHTML=svg;await document.fonts.ready;
@@ -311,7 +317,7 @@ def render(bundle,sections,target,lib):
     from contextlib import nullcontext
     with Browser() if need or target=='pdf' else nullcontext() as browser:
         if browser:
-            browser.start(lib if need else None)
+            browser.start(lib if need else None,light=target in ('pdf','asana'))
         html=[CSS]
         if len(sections)==1 and sum(kind=='mermaid' for kind,_ in sections[0]['chunks'])<=1:
             html.append('<style>@page{size:A4;margin:16mm}img{max-height:210mm}</style>')

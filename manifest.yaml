@@ -21,6 +21,7 @@ universal:
   - skills/project-ontology/SKILL.md    # первый запуск нового проекта: термины, сущности и связи
   - rules/diagrams.md
   - skills/project-ontology/mermaid.json
+  - skills/project-ontology/mermaid-light.json # светлый профиль Mermaid для PDF
   - skills/memory-search/SKILL.md       # read-only MCP поиск по текущему клиенту и свежая файловая память
   - scripts/memory-mcp.py              # stdio MCP адаптер существующего локального backend, без admin/actions
   - scripts/memory-vector.py           # Linux: общий индексатор и backend поиска, настройки задает оператор
@@ -90,6 +91,7 @@ universal:
   - skills/proofread/ai-signs.md # признаки машинного текста: справочник для вычитки
   - commands/canon.md                   # /canon = синхронизация проекта с каноном
   - commands/feedback-inbox.md          # разбор очереди поправок пользователя: кандидат -> память проекта или канон-инбокс
+  - scripts/toolkit_mermaid.py        # профиль Mermaid и подготовка схем к печати
   - scripts/md-pdf.py                   # движок рендера markdown в PDF (для скилла md-pdf)
   - scripts/ontology-export.py         # автономная сборка онтологии и проверка копий
   - scripts/md-docx.py                  # сборка .docx из markdown, stdlib-only; разбор md берет из md-pdf.py
