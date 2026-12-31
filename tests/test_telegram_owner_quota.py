@@ -8,15 +8,19 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_telegram_session_owner_fakes import (  # noqa: E402
     Base, FakeClock, NOW, import_client, refresh_request, req_hash, send_request,
     write_heartbeat, write_package,
 )
+
+from telegram_session_owner import Store  # noqa: E402
 
 TERMINAL = {
     "sent": ("SENT", 0, NOW + 7 * 86400),
@@ -41,6 +45,34 @@ def put_status(root: Path, req: dict, state: str, code: str, exit_code: int, ret
     p = d / f"{req['request_id']}.json"
     p.write_text(json.dumps(reply))
     os.chmod(p, 0o600)
+
+
+class Vanishing(Store):
+    """Убирает путь между списком и чтением, как это делает владелец."""
+    def __init__(self, target, *, on_list, rename_to=None):
+        super().__init__()
+        self.target, self.on_list, self.fired = target, on_list, False
+        self.rename_to = rename_to
+
+    def vanish(self):
+        self.fired = True
+        if self.rename_to:
+            self.target.rename(self.rename_to)
+        elif self.target.is_dir():
+            shutil.rmtree(self.target)
+        else:
+            self.target.unlink()
+
+    def list(self, path):
+        if self.on_list and not self.fired and self.target.is_relative_to(path):
+            self.vanish()
+            raise FileNotFoundError(self.target)
+        return super().list(path)
+
+    def inspect(self, path):
+        if not self.on_list and not self.fired and Path(path) == self.target:
+            self.vanish()
+        return super().inspect(path)
 
 
 class Quota(Base):
@@ -138,6 +170,50 @@ class Quota(Base):
                 self.setUp()
                 self.add_pending(100, kind)
                 self.assertFull(self.submit(send_request("a")))
+
+    # --- владелец убирает пакет, пока клиент считает место ---
+    def test_path_removed_during_count_does_not_reject_send(self):
+        for victim in ("package", "reservation", "status", "listing"):
+            with self.subTest(victim):
+                self.setUp()
+                self.add_terminal(3)
+                gone, kept = sorted((self.root / "outbox").iterdir())[:2]
+                reserve = gone / ".reservation.json"
+                if victim == "reservation":
+                    reserve.write_text(json.dumps({"request_id": gone.name, "bytes": 10}))
+                    os.chmod(reserve, 0o600)
+                target = {"package": gone, "reservation": reserve, "listing": gone,
+                          "status": self.root / "status" / f"{gone.name}.json"}[victim]
+                store = Vanishing(target, on_list=victim == "listing")
+                packages, used, _ = self.c._usage(store, self.root)
+                self.assertTrue(store.fired)
+                self.assertIn(kept, packages)
+                self.assertGreater(used, 0)
+
+    def test_directory_renamed_during_count_is_still_counted(self):
+        self.add_terminal(1)
+        package = next((self.root / "outbox").iterdir())
+        old, new = package / ".final", package / "output"
+        old.mkdir(mode=0o700)
+        (old / "part").write_bytes(b"x" * 100_000)
+        os.chmod(old / "part", 0o600)
+        expected = self.c._usage(Store(), self.root)[1]
+        store = Vanishing(old, on_list=False, rename_to=new)
+        self.assertEqual(self.c._usage(store, self.root)[1], expected)
+        self.assertTrue(new.is_dir())
+
+    def test_count_gives_up_after_limited_attempts(self):
+        with patch.object(self.c, "_usage_once", side_effect=FileNotFoundError) as once:
+            with self.assertRaises(FileNotFoundError):
+                self.c._usage(Store(), self.root)
+        self.assertEqual(once.call_count, 5)
+
+    def test_unsafe_path_still_rejected_during_count(self):
+        self.add_terminal(1)
+        package = next((self.root / "outbox").iterdir())
+        os.chmod(package / "request.json", 0o644)
+        with self.assertRaises(self.c._Error):
+            self.c._usage(Store(), self.root)
 
 
 if __name__ == "__main__":
