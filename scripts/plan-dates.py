@@ -365,8 +365,8 @@ def lint(lines, stats, waits, now, plan_dir):
                         report('ERROR', f'Строка {index + 1}: пустая колонка "{column}".')
         if count != int(expected):
             report('ERROR', f'Раздел "{kind}": число N не равно числу строк таблицы ({count}).')
-        if kind == 'Риски' and count > 7:
-            report('WARN', 'В таблице рисков больше 7 строк.')
+        if kind == 'Риски' and count > 8:
+            report('WARN', 'В таблице рисков больше 8 строк.')
 
     lint_owner_questions(plan_sections, visible, blocker_rows, stats, report)
     for index, stamp in done_items(lines, now):

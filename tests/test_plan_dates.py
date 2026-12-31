@@ -29,15 +29,18 @@ NOW_DT = datetime(2026, 11, 23, 12, 0, tzinfo=MSK)
 
 BLK_HEAD = "| Ждем | Что | Держит | С | Снимется | Где | Примечание |"
 WORK_HEAD = "| Кто | Что | Для | Начато | Готово | Где | Примечание |"
-RISK_HEAD = "| Чей | Уровень | Риск | Чем грозит | Признак | Мера | С |"
+RISK_HEAD = (
+    "| Уровень | Что может случиться | Чем грозит: срок, деньги, люди | Можем повлиять "
+    "| Как заметим | Что делаем сейчас | Если случится | Кто следит | С какого числа |"
+)
 HOLD_HEAD = "| Держатель | Обычно, дн | Затяжно, дн | Замеров, шт | Открыто, шт |"
 HOLD_SEP = "| --- | --- | --- | --- | --- |"
 
 BLK_ROW = "| dwl | Решение | этап 1 | 22.11 | 24.11 | [ссылка](x) | - |"
 WORK_ROW = "| Claude2 | Работа | этап 1 | 22.11 01:20 | 24.11 | ветка | - |"
 RISK_ROWS = [
-    "| Claude2 | высокий | Риск один | грозит | признак | мера | 20.11 |",
-    "| Claude2 | средний | Риск два | грозит | признак | мера | 20.11 |",
+    "| высокий | Риск один | грозит | да | признак | мера | ответ | Claude2 | 20.11 |",
+    "| средний | Риск два | грозит | да | признак | мера | ответ | Claude2 | 20.11 |",
 ]
 HOLD_ROW = "| dwl | 1 | 3 | 0 (по умолчанию: мало данных) | 0 |"
 
@@ -705,13 +708,27 @@ class LintTests(Base):
         self.assertIn("горит", proc.stdout)
         self.assertIn("w1", proc.stdout)
 
-    def test_warn_more_than_7_risks(self):
-        rows = [f"| Claude2 | средний | Риск {i} | грозит | признак | мера | 20.11 |" for i in range(8)]
+    def test_warn_more_than_8_risks(self):
+        rows = [f"| средний | Риск {i} | грозит | да | признак | мера | ответ | Claude2 | 20.11 |" for i in range(9)]
         self.assertOneWarn(self.lint(plan_text(risk_rows=rows)))
 
-    def test_7_risks_no_warn(self):
-        rows = [f"| Claude2 | средний | Риск {i} | грозит | признак | мера | 20.11 |" for i in range(7)]
+    def test_8_risks_no_warn(self):
+        rows = [f"| средний | Риск {i} | грозит | да | признак | мера | ответ | Claude2 | 20.11 |" for i in range(8)]
         self.assertClean(self.lint(plan_text(risk_rows=rows)))
+
+    def test_no_risks_needs_only_a_dated_line(self):
+        text = plan_text(risk_rows=[]).replace(
+            RISK_HEAD + "\n" + "|" + " --- |" * 9, "Рисков выше низкого нет, проверено 23.11.")
+        self.assertNotIn(RISK_HEAD, text)
+        self.assertClean(self.lint(text))
+
+    def test_seven_column_risk_table_of_older_plans_stays_valid(self):
+        old = ["| Чей | Уровень | Риск | Чем грозит | Признак | Мера | С |", "|" + " --- |" * 7,
+               "| Claude2 | высокий | Риск один | грозит | признак | мера | 20.11 |"]
+        text = plan_text(risk_rows=[RISK_ROWS[0]])
+        new = [RISK_HEAD, "|" + " --- |" * 9, RISK_ROWS[0]]
+        self.assertIn("\n".join(new), text)
+        self.assertClean(self.lint(text.replace("\n".join(new), "\n".join(old))))
 
     def test_warn_header_more_than_5_nonempty_lines(self):
         header = ["", "Обновлено: 23.11 11:00 MSK.", "Строка 2.", "Строка 3.", "Строка 4.", "", "Строка 5.", "Строка 6."]
