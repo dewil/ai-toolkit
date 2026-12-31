@@ -317,13 +317,17 @@ class OntologyExportContract(unittest.TestCase):
             folder = self.root / str(count)
             folder.mkdir()
             rows = export["sources"](self.source)
-            with patch.object(export["Browser"], "__init__", return_value=None), \
+            with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]), \
+                    patch.object(export["Browser"], "__init__", return_value=None), \
                     patch.object(export["Browser"], "__exit__", return_value=None), \
                     patch.object(export["Browser"], "start"), \
-                    patch.object(export["Browser"], "image", return_value=b"fixture"), \
+                    patch.object(export["Browser"], "image", return_value=(b"fixture", 200)), \
                     patch.object(export["Browser"], "pdf", return_value=b"pdf") as pdf:
                 artifact = export["render"](folder, rows, "pdf", doc)
             body = pdf.call_args.args[0]
+            self.assertIn('style="width: 270.0px"', body)
+            self.assertIn('img{max-width:100%', body)
+            self.assertIn('text-align:center', body)
             self.assertEqual("<nav>" in body, count > 1)
             self.assertNotIn("nav{break-after:page}", body)
             self.assertNotIn("}article{break-before:page}", body.replace("\n", ""))
@@ -389,7 +393,7 @@ class OntologyExportContract(unittest.TestCase):
                     with patch.dict(code_globals, {"JS_SHA": hashlib.sha256(library.read_bytes()).hexdigest()}), \
                          patch.object(browser, "js") as js, \
                          patch.object(browser, "call", return_value={"targetId": "tab", "sessionId": "sess"}), \
-                         patch.object(browser, "image", return_value=b"fixture"), \
+                         patch.object(browser, "image", return_value=(b"fixture", 200)), \
                          patch.object(browser, "pdf", return_value=b"fixture"), \
                          patch.object(browser_cls, "__exit__"):
                         with patch.dict(code_globals, {"Browser": lambda: browser}):

@@ -132,10 +132,7 @@ class Browser:
     def image(self, src, index):
         if self.light:
             from toolkit_mermaid import mermaid_print_source
-            try:
-                src=mermaid_print_source(src)
-            except RuntimeError as err:
-                raise Invalid(str(err)) from err
+            src=mermaid_print_source(src)
         dims=self.js("""(async()=>{document.body.replaceChildren();
           const {svg}=await mermaid.render("diagram"+%d,%s);
           document.body.innerHTML=svg;await document.fonts.ready;
@@ -150,7 +147,7 @@ class Browser:
                          clip=dict(x=0,y=0,width=w,height=h,scale=min(2,12000/max(w,h))))
         raw=base64.b64decode(result['data'],validate=True)
         require(raw.startswith(b'\x89PNG\r\n\x1a\n') and len(raw)>500,'no PNG')
-        return raw
+        return raw, w
 
     def pdf(self, html):
         self.js("document.documentElement.lang='ru';document.title='Онтология проекта';true")
@@ -265,7 +262,7 @@ code{font:14px monospace;background:#eff3f6}h2{border-left:4px solid #228986;pad
 article+article{break-before:page}h1,h2,h3{break-after:avoid;color:#135268}
 p{margin:0 0 .45em;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere}
 figure{break-inside:avoid;margin:10px auto;text-align:center}
-img{max-width:100%;max-height:345mm}figcaption{font-size:12px;margin-top:8px;color:#425969}
+img{max-width:100%;max-height:345mm;height:auto;object-fit:contain}figcaption{font-size:12px;margin-top:8px;color:#425969}
 a{color:#145473}nav{margin-bottom:1.5em;border-bottom:1px solid #aac1ca}</style>"""
 
 
@@ -308,6 +305,8 @@ def render(bundle,sections,target,lib):
             'PlantUML needs an approved local renderer')
     need=any(k=='mermaid' for s in sections for k,_ in s['chunks'])
     require(not need or lib,'provide --mermaid-js for diagrams')
+    if need and target=='pdf':
+        from toolkit_mermaid import MERMAID_MAX_UPSCALE
     if lib:
         require(lib.resolve()==lib.absolute() and lib.stat().st_size<=10000000)
     def artifact(name,body):
@@ -341,7 +340,7 @@ def render(bundle,sections,target,lib):
                     n+=1
                     counter+=1
                     try:
-                        png=browser.image(line,counter)
+                        png, width=browser.image(line,counter)
                     except Invalid as err:
                         raise Invalid(f'diagram {counter}: {err}') from err
                     name=f'{prefix[:12]}-diagram-{n:03}.png'
@@ -349,7 +348,8 @@ def render(bundle,sections,target,lib):
                     alt=f"{s['title']} — схема {n}"
                     text.append(alt+' ('+name+')')
                     if target=='pdf':
-                        html.append('<figure><img alt="'+escape(alt)+'" src="data:image/png;base64,'+
+                        html.append(f'<figure><img style="width: {width * MERMAID_MAX_UPSCALE}px" alt="'+
+                                    escape(alt)+'" src="data:image/png;base64,'+
                                     base64.b64encode(png).decode()+'"><figcaption>'+escape(alt)+' · '+name+'</figcaption></figure>')
                 else:
                     text.append(line)
